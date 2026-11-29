@@ -10,6 +10,7 @@
 #   - No sign-in on this machine: leave at once.
 #   - report / raise_decision: note the task in the session's binding file (append only, so
 #     parallel tool calls cannot lose one). `report` with status done removes it.
+#   - every tool call, first (BS2): once per 5 minutes per session, `mind-checkin hello-send`, detached: the session says hello to the Minds that know its repo.
 #   - any other tool: once per 5 minutes per session, hand the bindings to `mind-checkin send`,
 #     detached, so a slow network never slows a tool call.
 #   - run with the argument `stop` (the Stop hook, a turn ended): first the ask check (IG11: a turn that asks a person something but posted nothing to the Mind
@@ -265,6 +266,46 @@ if [ "$mode" = stop ]; then
 fi
 relay_prove "$sid"
 relay_stamp busy
+
+# BS2 - the hello: this session says it exists, so the Mind can list it under a task even when it never called report or raise_decision. Runs before every
+# early exit below (the bind branch, the "nothing bound" exit); a subagent (agent_id) sends nothing. Own stamp, once per 5 minutes per session; the send
+# is detached like the check-in's, never blocks and prints nothing. The cwd and the transcript path are the hook input's own top-level fields.
+hello_note() {
+  [ -z "$sub" ] || return 0
+  # Only a Claude Code session id (a lower-case UUID) says hello: the server takes nothing else, and it names the stamp files.
+  _hx='[0-9a-f]'
+  case $sid in $_hx$_hx$_hx$_hx$_hx$_hx$_hx$_hx-$_hx$_hx$_hx$_hx-$_hx$_hx$_hx$_hx-$_hx$_hx$_hx$_hx-$_hx$_hx$_hx$_hx$_hx$_hx$_hx$_hx$_hx$_hx$_hx$_hx) ;; *) return 0 ;; esac
+  _hs="$dir/stamps/$sid.hello"
+  # The hot path, no fork: stamps/<id>.hello-due carries a time 5 minutes after the last hello (set below); `true >` gives hello-now the time of
+  # this call (a regular builtin: a failed redirection does not end the hook). Due newer than now: not yet.
+  if [ -f "$_hs-due" ] && true > "$_hs-now" && [ "$_hs-due" -nt "$_hs-now" ]; then return 0; fi
+  _hl=0
+  [ -f "$_hs" ] && read -r _hl < "$_hs"
+  case $_hl in ''|*[!0-9]*) _hl=0 ;; esac
+  _hn=$(date +%s) || return 0
+  [ $((_hn - _hl)) -ge 300 ] || return 0
+  mkdir -p "$dir/stamps" || return 0
+  printf '%s\n' "$_hn" > "$_hs"
+  # BSD date -r EPOCH, else GNU / busybox date -d @EPOCH; neither: no due file, and every call takes the date path above (as before).
+  _hd=$(date -r "$((_hn + 300))" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$((_hn + 300))" +%Y%m%d%H%M.%S 2>/dev/null) && [ -n "$_hd" ] && touch -t "$_hd" "$_hs-due" 2>/dev/null
+  # The cwd and the transcript path: top-level JSON strings. \\ \/ \" are unescaped; any other escape (\u, \n...) reads as no value (no cwd: the
+  # folder name is "Claude Code session"). A Windows path (C:\\Users\\x) is kept.
+  _hc=$(printf '%s' "$top" | sed -n -E 's/.*"cwd" *: *"(([^"\\]|\\.)*)".*/\1/p' | head -n 1 | hello_unesc)
+  _ht=$(printf '%s' "$top" | sed -n -E 's/.*"transcript_path" *: *"(([^"\\]|\\.)*)".*/\1/p' | head -n 1 | hello_unesc)
+  if [ "${MIND_CHECKIN_FOREGROUND:-}" = 1 ]; then
+    MIND_HELLO_CWD=$_hc MIND_HELLO_TP=$_ht sh "$here/mind-checkin" hello-send "$sid" </dev/null
+  else
+    ( MIND_HELLO_CWD=$_hc MIND_HELLO_TP=$_ht sh "$here/mind-checkin" hello-send "$sid" </dev/null >/dev/null 2>&1 3>&- & )
+  fi
+  return 0
+}
+# stdin: a JSON string's body; stdout: it unescaped, or nothing when it holds an escape other than \\ \/ \".
+hello_unesc() {
+  awk '{ o = ""; r = $0
+    while ((p = index(r, "\\")) > 0) { c = substr(r, p + 1, 1); if (c != "\\" && c != "/" && c != "\"") exit; o = o substr(r, 1, p - 1) c; r = substr(r, p + 2) }
+    print o r; exit }'
+}
+hello_note
 
 # IG11 - the ask check's proof that the session posted: `sessions/<id>.asked-at` (epoch) when this tool call put something to the Mind - a Mind tool
 # (raise_decision, wait_for_decisions, watch, request_work, request_test_run, request_experiment) whose reply is not an error, a Bash
