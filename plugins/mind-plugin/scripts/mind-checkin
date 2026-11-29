@@ -13,7 +13,7 @@
 #   mind-checkin link   [--url ORIGIN] [--server NAME]   re-link MCP server names, no sign-in, no network
 #   mind-checkin status [--test]             the doctor: what works, what does not, and the fix (says plugin or connect line, BT26)
 #   mind-checkin status --here               BT23: will a finished job wake THIS session? live | not live | unknown (= doctor checks 6-8, PP19)
-#   mind-checkin doctor [--json] [--brief]   PP19: is this computer and this session set up to get Mind wakes? ok / !! with the fix / -- per check
+#   mind-checkin doctor [--json] [--brief]   PP19: is this computer and this session set up to get Mind wakes? ok / !! with the fix / -- per check (12: PU2, plugin older than the Mind's)
 #   mind-checkin stop-old-relays             stop relays started before PP20 b (no relays/KEY.gen file): they never reload themselves
 #   mind-checkin send SESSION                run by mind-checkin-hook.sh, detached
 #   mind-checkin hello-send SESSION          BS2/BS3: run by the hook, detached: the session says hello to the Minds that know its repo
@@ -180,6 +180,7 @@ access_token() {
   wr "$_d/access_exp" $(( $(now) + $(num "$(jnum expires_in)") ))
   wr "$_d/backoff_until" 0
   save_repos
+  save_gen "$(odir "$1")" # per origin, also for a launcher refresh (TSUB): check 12 reads origins/<o>/gen
   lock_release
   TOKEN=$_access
   return 0
@@ -589,6 +590,7 @@ cmd_login() {
   d=$(odir "$origin")
   mkdir -p "$d" "$dir/sessions" "$dir/stamps" || die "cannot write to $dir"
   wr "$d/origin" "$origin"
+  save_gen "$d"
   if [ -n "$launcher" ]; then
     # Its own folder, so a relay or check-in sign-in is never touched and the launcher token is never a relay token.
     ld="$d/launcher"
@@ -877,11 +879,11 @@ machine_checks_early() {
   # 2: the plugin, any copy (PP18), exactly one.
   plugin_scan
   _na=0; for _k in $PLUGIN_ACTIVE; do _na=$((_na + 1)); done
-  if [ "$_na" -gt 1 ]; then chk 2 '!!' plugin "two copies of the plugin are active ($PLUGIN_ACTIVE), so every hook runs twice" "keep one: claude plugin uninstall <the one you do not want>"
+  if [ "$_na" -gt 1 ]; then chk 2 '!!' plugin "two copies of the plugin are active ($PLUGIN_ACTIVE), so every hook runs twice" "$BOTH_FIX"
   elif [ "$_na" = 1 ]; then chk 2 ok plugin "the plugin is installed ($PLUGIN_ACTIVE)"
   elif [ -n "$PLUGIN_OFF" ]; then chk 2 '!!' plugin "the plugin is turned off here ($PLUGIN_OFF is false in a settings file)" "set it to true, or remove the line"
   elif grep -q "$MARKER" "$(settings_path)" 2>/dev/null; then chk 2 -- plugin "the connect line's hooks are installed instead of the plugin"
-  else chk 2 '!!' plugin "the Mind plugin is not installed" "claude plugin marketplace add claudedemimonde/mind-plugin && claude plugin install mind-plugin@mind --scope user"; fi
+  else chk 2 '!!' plugin "the Mind plugin is not installed" "$INSTALL_FIX"; fi
   # 3: this repo's .claude/settings.json names the plugin, only when the repo is one of the Mind's. The server's list of repos is kept in
   # repos (one owner/name per line, lower case); the match is local, no repo name is sent anywhere.
   _top=$(git rev-parse --show-toplevel 2>/dev/null) || _top=
@@ -895,7 +897,8 @@ machine_checks_early() {
     if grep -q 'extraKnownMarketplaces' "$_rs" 2>/dev/null && grep -Eq '"autoUpdate" *: *true' "$_rs" 2>/dev/null && grep -Eq '"mind-plugin@[A-Za-z0-9._-]+" *: *true' "$_rs" 2>/dev/null; then
       chk 3 ok repo-settings "$_rs lists a Mind marketplace with autoUpdate and enables the plugin"
     else
-      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true) and enabledPlugins \"mind-plugin@mind\": true to $_rs"
+      plugin_mkt
+      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true) and enabledPlugins \"mind-plugin@${MKT:-mind}\": true to $_rs"
     fi
   fi
   # 4: the installed scripts are the newest plugin's.
@@ -914,7 +917,7 @@ machine_checks_early() {
   _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have < "$dir/bin/.plugin-gen" || :
   if [ -z "$_newest" ]; then chk 4 -- install-gen "no plugin is installed, so there is no newer copy to compare"
   elif [ "$_have" = "$_newest" ]; then chk 4 ok install-gen "the scripts in $dir/bin are the newest plugin's (gen $_ng)"
-  else chk 4 '!!' install-gen "the scripts in $dir/bin are not the newest plugin's (installed: ${_have:-none}; plugin: $_newest)" "start a new Claude Code session: the plugin's hook installs its files on the first tool call"; fi
+  else chk 4 '!!' install-gen "the scripts in $dir/bin are not the newest plugin's (installed: ${_have:-none}; plugin: $_newest)" "$(update_fix "Restart Claude Code (it installs plugin updates when it starts, and the plugin's hook copies its files on the first tool call)")"; fi
   # 5: no MCP server at the Mind's url outside the plugin (Claude Code keeps it and hides the plugin's, so tool names stay the old ones).
   _bad5=
   if [ -n "$PLUGIN_ACTIVE" ]; then
@@ -984,6 +987,81 @@ save_repos() {
   return 0
 }
 
+# PU1: a token reply may carry "gen":1700000000 (or the same digits in a string), the Mind's own plugin gen. Cache it per origin in $1/gen,
+# digits only; a value that is not digits is dropped; no field (an older Mind) leaves the file alone and check 12 does not apply.
+save_gen() {
+  grep -Eq '"gen" *:' "$TMP/body" 2>/dev/null || return 0
+  _gv=$(sed -n 's/.*"gen" *: *"\{0,1\}\([^",} ]*\).*/\1/p' "$TMP/body" | head -n 1)
+  case $_gv in ''|*[!0-9]*) rm -f "$1/gen" 2>/dev/null; return 0 ;; esac
+  [ ${#_gv} -le 12 ] || { rm -f "$1/gen" 2>/dev/null; return 0; }
+  wr "$1/gen" "$_gv" 2>/dev/null || :
+  return 0
+}
+
+# PU3: the marketplace this computer's plugin comes from, for the update and install lines. MKT is project-mind or mind or empty (the
+# allow-list: nothing else is ever put into a command). CLAUDE_PLUGIN_ROOT (.../cache/<marketplace>/mind-plugin/...) is set for a hook and
+# names the copy that runs; elsewhere, or for a worktree copy, the one active plugin key does. Needs plugin_scan first.
+MKT=
+plugin_mkt() {
+  MKT=
+  _pr=$(printf '%s' "${CLAUDE_PLUGIN_ROOT:-}" | tr '\\' '/')
+  _m=
+  case $_pr in */cache/*/mind-plugin|*/cache/*/mind-plugin/*) _m=${_pr#*/cache/}; _m=${_m%%/*} ;; esac
+  case $_m in project-mind|mind) MKT=$_m; return 0 ;; esac
+  case $PLUGIN_ACTIVE in ''|*' '*) return 0 ;; esac
+  _m=${PLUGIN_ACTIVE#mind-plugin@}
+  case $_m in project-mind|mind) MKT=$_m ;; esac
+  return 0
+}
+# Lines inside a fix are separated by US (\037): the checks file is one line per check. The reports turn it into line breaks.
+US=$(printf '\037')
+BOTH_FIX="keep one: claude plugin uninstall <the one you do not want>"
+# No copy installed: the public marketplace (claudedemimonde/project-mind is private, so most people cannot add it).
+INSTALL_FIX="claude plugin marketplace add claudedemimonde/mind-plugin${US}claude plugin install mind-plugin@mind --scope user"
+# update_fix LEAD: what to do about an old plugin. Two copies: the uninstall row, never an update command. Else LEAD, then the two update lines.
+update_fix() {
+  plugin_mkt
+  _nu=0; for _k in $PLUGIN_ACTIVE; do _nu=$((_nu + 1)); done
+  if [ "$_nu" -gt 1 ]; then printf '%s' "$BOTH_FIX"
+  elif [ -z "$MKT" ] && [ "$_nu" = 0 ] && [ -z "$PLUGIN_OFF" ]; then printf '%s. If that does not help, install the plugin:%s%s' "$1" "$US" "$INSTALL_FIX"
+  elif [ -z "$MKT" ]; then printf '%s. If that does not help, run claude plugin list and update the marketplace your mind-plugin comes from' "$1"
+  else printf '%s. If that does not help, run:%sclaude plugin marketplace update %s%sclaude plugin update mind-plugin@%s' "$1" "$US" "$MKT" "$US" "$MKT"; fi
+}
+
+# PU2: check 12, the Mind scripts here are as new as the Mind's. The Mind's gen came with the last token reply (save_gen); a Mind whose gen is
+# less than a day old is not blamed (the plugin reaches a computer when Claude Code next starts). Compared with bin/.plugin-gen, the install
+# the hooks run, never with the copy this script came from (a worktree's). With "brief" (the SessionStart hook) a fault is shown once per
+# Claude Code process: resume, clear and compact keep the socket key, which keys a stamp in stamps/.
+plugin_current_check() {
+  _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have _ < "$dir/bin/.plugin-gen" || :
+  case $_have in ''|*[!0-9]*) chk 12 -- plugin-current "Mind plugin current: no plugin install here to compare"; return 0 ;; esac
+  # The plugin's own Mind (MIND_URL, else the plugin's default) decides when it is signed in and has told its gen: another Mind (a
+  # self-hosted one on a newer build) must not nag about a plugin it does not publish. Without it, the newest gen of the signed-in Minds.
+  _mg=0
+  _po=$(origin_of "${MIND_URL:-https://mind.wideopen.dev}")
+  if [ -n "$_po" ] && grep -qxF -- "$_po" "$TMP/origins" 2>/dev/null; then _mg=$(num "$(rd "$(odir "$_po")/gen")"); fi
+  if [ "$_mg" -le 0 ]; then
+    while IFS= read -r _o; do
+      [ -n "$_o" ] || continue
+      _g=$(num "$(rd "$(odir "$_o")/gen")")
+      [ "$_g" -le "$_mg" ] || _mg=$_g
+    done < "$TMP/origins"
+  fi
+  if [ "$_mg" -le 0 ]; then chk 12 -- plugin-current "Mind plugin current: the Mind has not told this computer its version"; return 0; fi
+  if [ "$_have" -ge "$_mg" ]; then chk 12 ok plugin-current "The Mind scripts here match the Mind's"; return 0; fi
+  if [ $(( $(now) - _mg )) -le 86400 ]; then chk 12 ok plugin-current "The Mind's scripts changed less than a day ago, so there is no need to update yet"; return 0; fi
+  if [ "${1:-}" = brief ]; then
+    _sk=; ! sock_key || _sk=$HK
+    [ -n "$_sk" ] || _sk=$(session_id)
+    if [ -n "$_sk" ]; then
+      if [ -f "$dir/stamps/plugin-old-$_sk" ]; then chk 12 ok plugin-current "The Mind scripts here are older than the Mind's (already shown in this session)"; return 0; fi
+      mkdir -p "$dir/stamps" 2>/dev/null && wr "$dir/stamps/plugin-old-$_sk" "$(now)" 2>/dev/null || :
+    fi
+  fi
+  plugin_scan
+  chk 12 '!!' plugin-current "The Mind scripts on this computer are older than the Mind's" "$(update_fix "Restart Claude Code (it installs plugin updates when it starts)")"
+}
+
 # PP19: `doctor` runs the checks and says ok / !! (with the fix) / -- for each. It makes no Claude Code child process and no network call
 # (nothing it checks needs one); --brief prints only the faults (nothing when all pass) and leaves out the relay checks 7-8, for the
 # SessionStart hook. --json: {"ok":bool,"checks":[{n,status,name,detail,fix}]}.
@@ -1001,6 +1079,7 @@ cmd_doctor() {
   session_checks ${brief:+brief}
   machine_check_path
   if hello_on; then chk 11 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 11 ok hello "off: sessions send the folder name only (turn on: mind-checkin hello on)"; fi
+  plugin_current_check ${brief:+brief}
   # the report
   if [ -n "$brief" ]; then awk -F"$TAB" '$2 == "!!"' "$TMP/checks" > "$TMP/shown"; else cp "$TMP/checks" "$TMP/shown"; fi
   if [ "$fmt" = json ]; then
@@ -1016,11 +1095,11 @@ cmd_doctor() {
     return 0
   fi
   while IFS=$TAB read -r _n _s _nm _d _f; do
-    if [ -n "$_f" ]; then printf '%-2s  %s %s: %s. Fix: %s\n' "$_s" "$_n" "$_nm" "$_d" "$_f"; else printf '%-2s  %s %s: %s\n' "$_s" "$_n" "$_nm" "$_d"; fi
+    if [ -n "$_f" ]; then printf '%-2s  %s %s: %s. Fix: %s\n' "$_s" "$_n" "$_nm" "$_d" "$(printf '%s' "$_f" | tr '\037' '\n' | awk 'NR > 1 { printf "      " } { print }')"; else printf '%-2s  %s %s: %s\n' "$_s" "$_n" "$_nm" "$_d"; fi
   done < "$TMP/shown"
   return 0
 }
-json_esc() { printf '%s' "$1" | tr -d '\000-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+json_esc() { printf '%s' "$1" | tr -d '\000-\036\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$US/\\\\n/g"; }
 
 # The doctor: per signed-in origin, a mark (ok or !!) and the fix for each thing that can be wrong.
 cmd_status() {
