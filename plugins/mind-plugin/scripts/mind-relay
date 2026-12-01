@@ -43,7 +43,14 @@
 #    when an id was posted or the server called it denied. The poll names the open ids (at most 20, never one it holds as fired). A fired answer
 #    (`K id fired "quoted firedText"`) is kept in relays/KEY.wended and posted in ONE turn with whatever else that poll brings: a job turn, a
 #    message turn, or a turn of its own. WR1: it does NOT use the job-turn cap; its own pace is one turn carrying watches every 2 minutes
-#    (relays/KEY.wpace, stamped by every turn that carries one), a paused relay posts nothing, and a held one is never named again.
+#    (relays/KEY.wpace, stamped by every turn that carries a fired watch and by a tick-only turn), a paused relay posts nothing, and a held one is never named again.
+#  - Repeating watches (BT53): the relay sends `ticks=1` and `<id>:<S>` for every watch it polls. The server answers a repeating watch `K id tick seq "text"`
+#    when its seq is above S. Per repeating watch the relay keeps S (the last seq it saw: it is sent at once, so the poll never gets a tick twice and never
+#    spins) and D (the last seq it posted) in relays/KEY.ticks, one "id S D" line each, a small file it rewrites (never the append-only .watches). A tick
+#    is held in relays/KEY.tended and goes out riding free on any turn that posts anyway (watch, job or message turn), or as a tick-only turn: a WATCH turn
+#    under WR1's pace (only when the 2-minute pace allows; it stamps relays/KEY.wpace; own allowance in relays/KEY.tposts, 96 a day, not the job cap). A tick
+#    the allowance or a paused relay refuses is dropped (S moved on, D did not); the next posted tick says "N ticks missed". A tick is not a fire: it never
+#    goes to wposted / delivered.
 #  - Delivered (WR3): after a turn carrying watch ids posted AND its wake was proven (a hook event of the session newer than that post, inside the
 #    wake window; a post nothing follows is a lost wake and its ids are never reported), the ids go to
 #    relays/KEY.wposted; every pass POSTs them (at most 20) to /api/v1/inbox/delivered and removes them on a 2xx (kept on any failure or a 404 from an
@@ -134,6 +141,9 @@ leftf="$dir/relays/$key.left"
 lockd="$dir/relays/$key.lock"
 genf="$dir/relays/$key.gen"
 kwatchesf="$dir/relays/$key.watches"
+tickf="$dir/relays/$key.ticks"
+tendedf="$dir/relays/$key.tended"
+tpostsf="$dir/relays/$key.tposts"
 wpostedf="$dir/relays/$key.wposted"
 wsettlef="$dir/relays/$key.wsettle"
 wpacef="$dir/relays/$key.wpace"
@@ -176,6 +186,9 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/mind-relay.XXXXXX") || exit 0
 : >> "$jendedf"
 : >> "$wendedf"
 : >> "$jpostsf"
+: >> "$tickf"
+: >> "$tendedf"
+: >> "$tpostsf"
 : >> "$wpostedf"
 : >> "$wsettlef"
 
@@ -526,7 +539,7 @@ dlv_next=0
 TOKEN=
 # get_poll WAIT TASKS -> body in $T/body, headers in $T/hdr. The poll has its own curl timeout, longer than WAIT and shorter than nginx's 60 s.
 get_poll() {
-  _url="$ORIGIN/api/v1/inbox?relay=$relay_id&tasks=$2&wait=$1&format=lines&notices=1&scope=1"
+  _url="$ORIGIN/api/v1/inbox?relay=$relay_id&tasks=$2&wait=$1&format=lines&notices=1&ticks=1&scope=1"
   # BT23: the open job ids, and of those the ones to count as waited-on (set by the loop; empty for the short second poll).
   [ -z "$PJOBS" ] || _url="$_url&jobs=$PJOBS"
   [ -z "$PWAIT" ] || _url="$_url&waiting=$PWAIT"
@@ -654,6 +667,7 @@ parse_body() {
   : > "$T/jset"
   : > "$T/wres"
   : > "$T/wden"
+  : > "$T/wtick"
   # NS1: the decisions of the sessions on this socket, and how each polled task is held, when this Mind took the scope. _task / _mode follow the latest T line.
   _task=; _mode=F
   [ "$SCOPEHDR" != 1 ] || build_dec
@@ -708,6 +722,15 @@ parse_body() {
         [ ${#_a} -le 64 ] || continue
         case $_b in
           denied) printf '%s\n' "$_a" >> "$T/wden" ;;
+          tick)
+            # BT53: K id tick seq "quoted text". A tick the relay cannot read is dropped (the server hands it back only above the seq sent).
+            _c=$(printf '%s' "$_c" | tr -d '\r'); _d=$(printf '%s' "$_d" | tr -d '\r')
+            case $_c in ''|*[!0-9]*) continue ;; esac
+            [ ${#_c} -le 9 ] || continue
+            # Unreadable text still moves S on (else the server hands the tick back at once and the poll spins); it is posted as a plain line.
+            case $_d in \"*\") if [ ${#_d} -ge 2 ] && [ ${#_d} -le 400 ]; then _d=$(printf '%s' "$_d" | tr -d '\000-\037\177'); else _d=-; fi ;; *) _d=- ;; esac
+            printf '%s\t%s\t%s\n' "$_a" "$_c" "$_d" >> "$T/wtick"
+            ;;
           fired)
             _c=$(printf '%s' "$_c" | tr -d '\r')
             case $_c in \"*\") if [ ${#_c} -ge 2 ] && [ ${#_c} -le 2200 ]; then _c=$(printf '%s' "$_c" | tr -d '\000-\037\177'); else _c=-; fi ;; *) _c=- ;; esac
@@ -831,7 +854,7 @@ build_text() {
   fi
   # A held watch result rides the turn too (BT31); the caller closes it only when the turn posted.
   watch_text
-  if [ -n "$WIDS" ]; then TEXT="${TEXT:+$TEXT\\n\\n}$WTEXT"; fi
+  if [ -n "$WIDS$WTICK" ]; then TEXT="${TEXT:+$TEXT\\n\\n}$WTEXT"; fi
 }
 # Of $T/msgs: the ones not yet written into the session go to $T/new, the ones that only need their ack to $T/ackonly.
 split_new() {
@@ -1114,7 +1137,7 @@ job_caps_ok() {
 }
 job_posted() {
   printf '%s\n' "$(date +%s)" >> "$jpostsf"
-  tail -n 100 "$jpostsf" > "$jpostsf.tmp.$$" 2>/dev/null && mv -f "$jpostsf.tmp.$$" "$jpostsf"
+  tail -n 200 "$jpostsf" > "$jpostsf.tmp.$$" 2>/dev/null && mv -f "$jpostsf.tmp.$$" "$jpostsf"
 }
 # After a job turn posted: a done-with-PR result becomes R <epoch> <id> (the PR is still followed, JO6); every other one is closed with D.
 jobs_posted_ids() { # sid ids...
@@ -1145,11 +1168,11 @@ jobs_turn() { # sid ids...
   job_caps_ok || return 3
   # A held watch result rides this turn: one turn per poll (BT31).
   watch_text
-  if ! post_line "Mind jobs $PREAMBLE:\\n$_text${WIDS:+\\n\\n$WTEXT}"; then fail || exit 0; return 1; fi
+  if ! post_line "Mind jobs $PREAMBLE:\\n$_text${WTEXT:+\\n\\n$WTEXT}"; then fail || exit 0; return 1; fi
   job_posted
   # shellcheck disable=SC2086
   jobs_posted_ids "$_ts" $_used
-  [ -z "$WIDS" ] || watch_done
+  [ -z "$WIDS$WTICK" ] || watch_done
 }
 # WR6: results held past the hourly cap ($T/jheld: "sid id id..." per group) go out as ONE turn, at most every 15 minutes (hourly after 3 hours
 # with no person's turn): one line each, oldest first; the newest 30 in full, older ones as ids. A done-with-PR result keeps its R record.
@@ -1177,14 +1200,14 @@ jobs_bundle() {
   done < "$T/bun.s"
   [ -z "$_more" ] || _text="- and $_bk more: $_more; list_jobs has them${_text:+\\n$_text}"
   watch_text
-  if ! post_line "Mind jobs $PREAMBLE:\\n$_text${WIDS:+\\n\\n$WTEXT}"; then fail || exit 0; return 0; fi
+  if ! post_line "Mind jobs $PREAMBLE:\\n$_text${WTEXT:+\\n\\n$WTEXT}"; then fail || exit 0; return 0; fi
   wr "$jbundlef" "$_bn"
   BUNDLED=1
   while read -r _bs _brest; do
     # shellcheck disable=SC2086
     jobs_posted_ids "$_bs" $_brest
   done < "$T/jheld"
-  [ -z "$WIDS" ] || watch_done
+  [ -z "$WIDS$WTICK" ] || watch_done
 }
 # JO6: one turn for a red PR, per (id, nudgeAt). The key goes in the file of the session that holds the id's R line, so a restart does not
 # post it twice. Returns 1 when it could not post (paused, over the cap, socket refused; the next poll hands the record back), 2 when there is
@@ -1292,8 +1315,11 @@ watches_stream() {
 }
 # The ids to poll, newest first, at most 20: a W line with no D for its session, and not held as fired (a held id is never sent again).
 watches_open() {
-  awk -v cachef="$wendedf" '
-    BEGIN { while ((getline l < cachef) > 0) { n = split(l, a, "\t"); if (n >= 2) cache[a[1]] = 1 } }
+  awk -v cachef="$wendedf" -v tickf="$tickf" '
+    BEGIN {
+      while ((getline l < cachef) > 0) { n = split(l, a, "\t"); if (n >= 2) cache[a[1]] = 1 }
+      while ((getline l < tickf) > 0) { n = split(l, a, " "); if (n >= 2 && a[2] ~ /^[0-9]+$/ && length(a[2]) <= 9) sv[a[1]] = a[2] + 0 }
+    }
     $2 == "D" && NF >= 3 { done[$1 " " $3] = 1; next }
     $2 == "W" && $3 ~ /^[0-9]+$/ && $4 ~ /^[A-Za-z0-9_-]+$/ && length($4) <= 64 { c++; ce[c] = $3 + 0; cs[c] = $1; ci[c] = $4 }
     END {
@@ -1304,7 +1330,8 @@ watches_open() {
       for (k = 1; k <= 20 && k <= m; k++) {
         b = 0
         for (i = 1; i <= m; i++) if (!(i in used) && (b == 0 || ee[i] > ee[b])) b = i
-        used[b] = 1; print ii[b]
+        # Bare until a tick was seen: a Mind from before BT53 refuses id:seq (400, and the whole poll with it), and only a BT53 Mind ticks.
+        used[b] = 1; print ii[b] ((ii[b] in sv) && sv[ii[b]] > 0 ? ":" sv[ii[b]] : "")
       }
     }' "$T/wstream"
 }
@@ -1323,37 +1350,115 @@ watch_close() {
     grep -qx -- "D $1" "$dir/sessions/$_ds.watches" 2>/dev/null || printf 'D %s\n' "$1" >> "$dir/sessions/$_ds.watches"
   done
   watches_uncache "$1"
+  ticks_forget "$1"
 }
-# Sets WTEXT (JSON text, led by the fixed preamble) and WIDS from the held fired results, at most 20. Both stay empty while paused or inside the
-# 2-minute watch pace (WR1), so a held result is neither sent nor lost.
+# BT53: the S and D marks of a repeating watch, one "id S D" line each in relays/KEY.ticks (a small file, rewritten; S = the last seq seen, D = the
+# last seq posted; neither goes down).
+ticks_get() { # id S|D -> the value, 0 when none
+  awk -v id="$1" -v f="$2" '$1 == id { print (f == "S" ? $2 : $3) + 0; found = 1; exit } END { if (!found) print 0 }' "$tickf" 2>/dev/null
+}
+ticks_mark() { # id S|D value
+  awk -v id="$1" -v f="$2" -v v="$3" '
+    $1 == id { s = $2 + 0; d = $3 + 0; if (f == "S" && v + 0 > s) s = v + 0; if (f == "D" && v + 0 > d) d = v + 0; print id, s, d; done = 1; next }
+    { print }
+    END { if (!done) print id, (f == "S" ? v + 0 : 0), (f == "D" ? v + 0 : 0) }' "$tickf" > "$tickf.tmp.$$" 2>/dev/null && mv -f "$tickf.tmp.$$" "$tickf"
+}
+ticks_forget() { # a closed watch: its marks and its held tick go
+  [ -s "$tickf" ] && { awk -v id="$1" '$1 != id' "$tickf" > "$tickf.tmp.$$" 2>/dev/null && mv -f "$tickf.tmp.$$" "$tickf"; }
+  [ -s "$tendedf" ] && { awk -F"$TAB" -v id="$1" '$1 != id' "$tendedf" > "$tendedf.tmp.$$" 2>/dev/null && mv -f "$tendedf.tmp.$$" "$tendedf"; }
+  return 0
+}
+# Sets TLINES (JSON text lines) and TKS ("id:seq ..." of what they say) from the held ticks, at most 20, oldest first. Each line says how many ticks
+# were missed (the seq seen minus the last seq posted, less one).
+tick_lines() {
+  TLINES=; TKS=; _tc=0
+  [ -s "$tendedf" ] || return 0
+  while IFS=$TAB read -r _ti _tq _te _tt; do
+    [ "$_tc" -lt 20 ] || break
+    _td=$(ticks_get "$_ti" D)
+    _tm=$((_tq - _td - 1)); [ "$_tm" -ge 0 ] || _tm=0
+    if [ "$_tt" = - ]; then _tl="$_ti: tick $_tq"; else _tl="$_ti: $_tt"; fi
+    [ "$_tm" = 0 ] || _tl="$_tl, $_tm ticks missed"
+    TLINES="${TLINES:+$TLINES\\n}- $(jesc "$_tl")"
+    TKS="${TKS:+$TKS }$_ti:$_tq"
+    _tc=$((_tc + 1))
+  done < "$tendedf"
+}
+# The ticks of a posted turn: D moves to the seq posted, and the held line goes unless a newer tick replaced it meanwhile.
+ticks_posted() {
+  for _tp in $TKS; do
+    _tpi=${_tp%%:*}; _tps=${_tp##*:}
+    ticks_mark "$_tpi" D "$_tps"
+    awk -F"$TAB" -v id="$_tpi" -v q="$_tps" '!($1 == id && $2 + 0 <= q + 0)' "$tendedf" > "$tendedf.tmp.$$" 2>/dev/null && mv -f "$tendedf.tmp.$$" "$tendedf"
+  done
+  TKS=
+}
+# Sets WTEXT (JSON text, led by the fixed preamble), WIDS (held fired results, only when the 2-minute watch pace allows, WR1) and WTICK/TKS (held ticks), at most 20
+# each. All stay empty while paused, so a held result is neither sent nor lost. Ticks ride any turn that posts (BT53); a tick-only turn is ticks_flush.
 watch_text() {
-  WTEXT=; WIDS=
-  [ -s "$wendedf" ] || return 0
+  WTEXT=; WIDS=; WTICK=; TKS=; TLINES=
   [ -z "$paused" ] || return 0
-  [ "$(wpace_wait)" = 0 ] || return 0
-  _wc=0
-  while IFS=$TAB read -r _wi _we _wl; do
-    [ "$_wc" -lt 20 ] || break
-    WTEXT="${WTEXT:+$WTEXT\\n}- $(jesc "$_wl")"
-    WIDS="${WIDS:+$WIDS }$_wi"
-    _wc=$((_wc + 1))
-  done < "$wendedf"
-  [ -z "$WIDS" ] || WTEXT="Mind watches $PREAMBLE:\\n$WTEXT"
+  _wl=
+  if [ -s "$wendedf" ] && [ "$(wpace_wait)" = 0 ]; then
+    _wc=0
+    while IFS=$TAB read -r _wi _we _wl1; do
+      [ "$_wc" -lt 20 ] || break
+      _wl="${_wl:+$_wl\\n}- $(jesc "$_wl1")"
+      WIDS="${WIDS:+$WIDS }$_wi"
+      _wc=$((_wc + 1))
+    done < "$wendedf"
+  fi
+  tick_lines
+  [ -z "$TKS" ] || WTICK=1
+  [ -n "$WIDS$WTICK" ] || return 0
+  WTEXT="Mind watches $PREAMBLE:\\n$_wl${TLINES:+${_wl:+\\n}$TLINES}"
 }
-# The ids of a posted turn are closed (D) in their session files, remembered for the delivered report once the wake settles (WR3), and the watch pace restarts.
+# The ids of a posted turn are closed (D) in their session files, remembered for the delivered report once the wake settles (WR3), and the watch pace restarts; its ticks are marked posted.
 watch_done() {
   watches_stream
   _wt=$(fnum "$lastpostf"); [ "$_wt" -gt 0 ] || _wt=$(date +%s)
   for _wi in $WIDS; do watch_close "$_wi"; printf '%s %s\n' "$_wi" "$_wt" >> "$wsettlef"; done
-  wr "$wpacef" "$(date +%s)"
+  # Ticks ride free: only a turn that carried a fired watch restarts the pace.
+  [ -z "$WIDS" ] || wr "$wpacef" "$(date +%s)"
   WIDS=
+  [ -z "$TKS" ] || ticks_posted
+  WTICK=
 }
-# A turn of its own for held results, when no other turn of this poll carried them. Returns 1 when it could not post.
+# A turn of its own for held fired results, when no other turn of this poll carried them (ticks ride it). Returns 1 when it could not post.
 watches_flush() {
   watch_text
   [ -n "$WIDS" ] || return 0
   if ! post_line "$WTEXT"; then fail || exit 0; return 1; fi
   watch_done
+}
+# BT53: the tick-only turns' own allowance is 96 a day (relays/KEY.tposts); they do not use the job cap.
+tick_caps_ok() {
+  awk -v now="$(date +%s)" '{ if (now - $1 < 86400) d++ } END { exit !(d < 96) }' "$tpostsf"
+}
+# Seconds until a held tick may post as a tick-only turn (the 2-minute watch pace, WR1; 0 = due now), empty when none is held or paused.
+tick_wait() {
+  [ -s "$tendedf" ] || return 0
+  [ -z "$paused" ] || return 0
+  wpace_wait
+}
+# A tick-only turn: a watch turn under WR1's pace. Paused, or the 96 a day used up: the ticks are dropped (S already moved on, D did not, so the next
+# posted tick says how many were missed). Inside the pace they wait, and ride any turn that posts meanwhile.
+ticks_flush() {
+  [ -s "$tendedf" ] || return 0
+  if [ -n "$paused" ]; then : > "$tendedf"; return 0; fi
+  [ "$(wpace_wait)" = 0 ] || return 0
+  # A held fired watch goes first (WR1): watches_flush carries the ticks with it. Its post failed this pass (the socket refused, fail napped),
+  # so a tick-only turn now would stamp the pace without it and hold the fired watch 2 more minutes.
+  [ ! -s "$wendedf" ] || return 0
+  if ! tick_caps_ok; then : > "$tendedf"; return 0; fi
+  tick_lines
+  [ -n "$TKS" ] || return 0
+  if ! post_line "Mind watches $PREAMBLE:\\n$TLINES"; then fail || exit 0; return 1; fi
+  _tn=$(date +%s)
+  printf '%s\n' "$_tn" >> "$tpostsf"
+  tail -n 200 "$tpostsf" > "$tpostsf.tmp.$$" 2>/dev/null && mv -f "$tpostsf.tmp.$$" "$tpostsf"
+  wr "$wpacef" "$_tn"
+  ticks_posted
 }
 # After a poll: denied ids are closed; a fired result is held (wended) until a turn posts it.
 WPROG=
@@ -1362,6 +1467,17 @@ take_watches() {
   if [ -s "$T/wden" ]; then
     while read -r _i; do watch_close "$_i"; done < "$T/wden"
     WPROG=1
+  fi
+  if [ -s "$T/wtick" ]; then
+    # BT53: S moves on at once (it is what the next poll sends, so this tick is never handed back); the tick is held until a turn carries it.
+    _tn=$(date +%s)
+    while IFS=$TAB read -r _i _sq _txt; do
+      [ "$_sq" -gt "$(ticks_get "$_i" S)" ] || continue
+      ticks_mark "$_i" S "$_sq"
+      awk -F"$TAB" -v id="$_i" '$1 != id' "$tendedf" > "$tendedf.tmp.$$" 2>/dev/null && mv -f "$tendedf.tmp.$$" "$tendedf"
+      printf '%s\t%s\t%s\t%s\n' "$_i" "$_sq" "$_tn" "$_txt" >> "$tendedf"
+      WPROG=1
+    done < "$T/wtick"
   fi
   [ -s "$T/wres" ] || return 0
   _tn=$(date +%s)
@@ -1415,6 +1531,14 @@ adopt_old() {
         awk -F"$TAB" -v id="$_ei" '$1 == id { f = 1 } END { exit !f }' "$wendedf" || printf '%s\n' "$_el" >> "$wendedf"
       done < "$dir/relays/$_ok.wended"
     fi
+    # BT53: a repeating watch's marks go with it (else its next tick would be taken for a jump), and the day's tick turns.
+    if [ -f "$dir/relays/$_ok.ticks" ]; then
+      while IFS= read -r _tl0; do
+        _ti0=${_tl0%% *}
+        awk -v id="$_ti0" '$1 == id { f = 1 } END { exit !f }' "$tickf" || printf '%s\n' "$_tl0" >> "$tickf"
+      done < "$dir/relays/$_ok.ticks"
+    fi
+    [ -f "$dir/relays/$_ok.tposts" ] && cat "$dir/relays/$_ok.tposts" >> "$tpostsf"
     # WR8: the job posts (the hourly cap), the watch ids still to report, the watch pace and the bundle stamp come along.
     for _af in jposts wposted wsettle; do
       [ -f "$dir/relays/$_ok.$_af" ] && cat "$dir/relays/$_ok.$_af" >> "$dir/relays/$key.$_af"
@@ -1426,7 +1550,7 @@ adopt_old() {
     [ -f "$dir/relays/$_ok.dropped" ] && cat "$dir/relays/$_ok.dropped" >> "$droppedf"
     [ -f "$dir/relays/$_ok.delivered" ] && cat "$dir/relays/$_ok.delivered" >> "$deliveredf"
     [ -f "$dir/relays/$_ok.posts" ] && cat "$dir/relays/$_ok.posts" >> "$postsf"
-    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".held "$dir/relays/$_ok".dropped
+    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".held "$dir/relays/$_ok".ticks "$dir/relays/$_ok".tended "$dir/relays/$_ok".tposts "$dir/relays/$_ok".dropped
   done
   sort -n "$postsf" 2>/dev/null | tail -n 100 > "$postsf.tmp.$$" && mv -f "$postsf.tmp.$$" "$postsf"
   tail -n 200 "$deliveredf" > "$deliveredf.tmp.$$" 2>/dev/null && mv -f "$deliveredf.tmp.$$" "$deliveredf"
@@ -1484,6 +1608,7 @@ while :; do
   # BT23: held job results that are due go out, and the open job ids to poll come out of the same pass.
   jobs_flush
   watches_flush
+  ticks_flush
   held_note
   watches_stream
   WATCHPOLL=$(watches_open | tr '\n' ',')
@@ -1493,7 +1618,7 @@ while :; do
     # Nothing to poll for. The loop is healthy, signed in and listening: `mind-checkin status --here` reads this stamp.
     wr "$polledf" "$(date +%s)"
     # A held job result (over the job cap) is tried again soon.
-    if [ -s "$jendedf" ] || [ -s "$wendedf" ] || [ -s "$wpostedf" ] || [ -s "$wsettlef" ]; then nap 5 || exit 0; else nap 15 || exit 0; fi
+    if [ -s "$jendedf" ] || [ -s "$wendedf" ] || [ -s "$wpostedf" ] || [ -s "$wsettlef" ] || [ -s "$tendedf" ]; then nap 5 || exit 0; else nap 15 || exit 0; fi
     continue
   fi
   TOKEN=$(sh "$here/mind-checkin" token "$ORIGIN" 2>/dev/null) || TOKEN=
@@ -1510,6 +1635,10 @@ while :; do
     if [ "$_hd" -gt 0 ] && [ "$_hd" -lt "$_pw" ]; then _pw=$_hd; [ "$_pw" -ge 2 ] || _pw=2; fi
   fi
   # BT23: the ids marked waiting are only those of a session that is idle (and never while paused).
+  # BT53: with ticks held, never wait past the moment they may post (at least 2 s).
+  _tw=$(tick_wait)
+  # (0 after ticks_flush means a failed post, or a held fired watch whose post failed: keep the normal wait rather than polling every 2 s.)
+  if [ -n "$_tw" ] && [ "$_tw" -gt 0 ] && [ "$_tw" -lt "$_pw" ]; then _pw=$_tw; [ "$_pw" -ge 2 ] || _pw=2; fi
   PJOBS=$JOBPOLL; PPR=$JOBPR; PWAIT=
   if [ -z "$paused" ] && session_idle; then PWAIT=$JOBPOLL; fi
   PWATCH=$WATCHPOLL
@@ -1548,7 +1677,7 @@ while :; do
       if ! post_line "$TEXT"; then fail || exit 0; continue; fi
       remember "$IDS $NIDS"
       [ -z "$NIDS" ] || forget_pending "$NIDS"
-      [ -z "$WIDS" ] || watch_done
+      [ -z "$WIDS$WTICK" ] || watch_done
     fi
   fi
   # No message went out: the held notices may be due now (an urgent one arrived, or they are old enough).

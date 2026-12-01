@@ -19,7 +19,9 @@
 #   mind-checkin hello-send SESSION          BS2/BS3: run by the hook, detached: the session says hello to the Minds that know its repo
 #   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
-#   mind-checkin unwatch ID | watches | wait ID [--max D]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background)
+#   mind-checkin watch time every:30m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
+#   mind-checkin unwatch ID | watches | wait ID [--max D] [--after SEQ]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background);
+#                                              BT53: --after SEQ also returns on a repeating watch's next tick (its seq above SEQ), at once on a missed one
 #   mind-checkin token ORIGIN [launcher]     run by mind-relay (BT16) and mind-launcher (FS7): prints an access token, refreshing it when needed
 #   mind-checkin install --launcher [--url ORIGIN]   Mac only (FS6-FS7): sign in for mind:launcher and start the launchd agent
 #   mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test   the repos a "Fix in a new session" press may use
@@ -1812,6 +1814,9 @@ need_id() { case ${1:-} in ''|*[!A-Za-z0-9_-]*) die "give a watch id" ;; esac; [
 # running in this session, so `watch` insists the PreToolUse hook stamped hook-at in the last 10 minutes (as doctor's check 6 does; a live hook
 # stamps on every Bash call) and says so loudly when not. That check comes BEFORE any network call: no watch is set on the Mind then.
 HOOK_FRESH=600
+# BT53: the first plugin gen whose relay wakes on repeating-watch ticks (ticks=1, id:seq, relays/KEY.ticks). The gen is the epoch second of
+# scripts/pm-plugin-sync, so any sync of this change is at or above it.
+TICKS_GEN=1796142000
 cmd_watch() {
   [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin]"
   kind=$1; target=$2; shift 2
@@ -1829,6 +1834,20 @@ cmd_watch() {
   case $target in ''|*[!A-Za-z0-9_./#:+-]*) die "the target has a character that is not allowed" ;; esac
   [ ${#target} -le 200 ] || die "the target is too long"
   case $task in *[!A-Za-z0-9_-]*) die "the task id has a character that is not allowed" ;; esac
+  # BT53: every:<n>m or every:<n>h (15 minutes to 24 hours), stored by the Mind as every:<minutes>m; `every:1h` is `every:60m`.
+  repeat=
+  if [ "$kind" = time ]; then
+    case $target in
+      [Ee][Vv][Ee][Rr][Yy]:*)
+        _ev=${target#*:}; _eu=${_ev#"${_ev%?}"}; _en=${_ev%?}
+        _en=${_en#"${_en%%[!0]*}"}
+        case $_en in ''|*[!0-9]*) die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:30m" ;; esac
+        [ ${#_en} -le 5 ] || die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:30m"
+        case $_eu in m|M) _em=$_en ;; h|H) _em=$((_en * 60)) ;; *) die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:30m" ;; esac
+        { [ "$_em" -ge 15 ] && [ "$_em" -le 1440 ]; } || die "a repeating watch wakes every 15 minutes to 24 hours (every:15m to every:24h)"
+        target=every:${_em}m; repeat=1 ;;
+    esac
+  fi
   if [ -n "$until" ]; then
     if _s=$(dur_secs "$until"); then
       until=$(iso_in "$_s")
@@ -1847,6 +1866,20 @@ cmd_watch() {
   # At most 20 open watch ids a session: refuse the 21st rather than drop the oldest.
   if { [ -n "$wsid" ] || [ -n "$HK" ]; } && [ "$(open_watch_ids "$wsid" "$HK" | grep -c .)" -ge 20 ]; then
     die "this session already holds 20 open watches. Remove one with: mind-checkin unwatch <id>"
+  fi
+  # BT53: a relay older than the repeating watch would never wake on a tick (it would be woken in a loop or not at all): refuse before anything is set.
+  # No relay yet (the first watch of a session with no binding starts one from the installed scripts, which are this version) is let through.
+  if [ -n "$repeat" ] && [ -n "$HK" ]; then
+    _rg=; [ ! -f "$dir/relays/$HK.gen" ] || read -r _rg _ < "$dir/relays/$HK.gen" || :
+    _rp=; [ ! -f "$dir/relays/$HK.pid" ] || read -r _rp < "$dir/relays/$HK.pid" || :
+    _rlive=; case $_rp in ''|*[!0-9]*) ;; *) ! kill -0 "$_rp" 2>/dev/null || _rlive=1 ;; esac
+    _rold=
+    if [ -z "$_rg" ]; then [ -z "$_rlive" ] || _rold=1
+    # A connect-line install has no gen number: the connect line just wrote these scripts, so only a relay still running from before it is old,
+    # and a BT53 relay makes relays/KEY.ticks when it starts.
+    elif [ "$_rg" = connect-line ]; then [ -z "$_rlive" ] || [ -f "$dir/relays/$HK.ticks" ] || _rold=1
+    else case $_rg in *[!0-9]*) _rold=1 ;; *) { [ ${#_rg} -le 12 ] && [ "$_rg" -ge "$TICKS_GEN" ]; } || _rold=1 ;; esac; fi
+    [ -z "$_rold" ] || die "the relay on this computer is too old to wake on repeating watches (its gen: ${_rg:-none}). Update the Mind plugin (restart Claude Code, then run: $dir/bin/mind-checkin doctor). No watch was set"
   fi
   # The hook proof, before anything leaves the machine. A connect-line machine has no PreToolUse hook; its PostToolUse stamp is the proof there.
   if [ -n "$HK" ]; then
@@ -1894,6 +1927,7 @@ cmd_watch() {
   printf 'watch %s: %s\n' "$wid" "${wstate:-open}"
   [ -n "$(jstr taskId)" ] || printf 'no task: if this wake is lost, the Mind can only show it on Build.\n'
   _wait="$dir/bin/mind-checkin wait $wid"
+  [ -z "$repeat" ] || _wait="$_wait --after 0"
   if [ -z "$HK" ]; then
     if [ -n "$wsid" ] && [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
       mkdir -p "$dir/sessions" 2>/dev/null || true
@@ -1922,8 +1956,10 @@ cmd_watch() {
   else
     # The session is told to wait in the background, which wakes it when the watch fires. Close the id for the relay at once (D), so a
     # relay that comes up later (the Stop hook starts one, a paused one is let through) never wakes the session a second time for it.
-    printf 'D %s\n' "$wid" >> "$dir/relays/$HK.watches"
+    # A repeating watch is left open for the relay: it takes the watch up once it is live, and until then the background wait wakes the session.
+    [ -n "$repeat" ] || printf 'D %s\n' "$wid" >> "$dir/relays/$HK.watches"
     printf 'relay: not live — run: %s\n' "$_wait"
+    [ -z "$repeat" ] || printf 'When it prints a tick, run it again with that tick'"'"'s seq after --after, so a tick that lands while you are busy is not lost.\n'
   fi
 }
 
@@ -1978,14 +2014,18 @@ wait_delivered() {
 cmd_wait() {
   need_id "${1:-}"
   wid=$1; shift
-  max=; wmind=
+  max=; wmind=; after=
   while [ $# -gt 0 ]; do
     case $1 in
       --max) [ $# -ge 2 ] || die "--max needs a value"; max=$2; shift 2 ;;
+      --after) [ $# -ge 2 ] || die "--after needs a seq"; after=$2; shift 2 ;;
       --mind) [ $# -ge 2 ] || die "--mind needs a value"; wmind=$2; shift 2 ;;
       *) die "unknown option $1" ;;
     esac
   done
+  # BT53: --after SEQ also ends the wait when a repeating watch's seq is above SEQ (at once when a tick was missed).
+  case $after in *[!0-9]*) die "--after is the seq of the last tick you saw (0 the first time)" ;; esac
+  [ ${#after} -le 9 ] || die "--after is the seq of the last tick you saw (0 the first time)"
   deadline=
   if [ -n "$max" ]; then _s=$(dur_secs "$max") || die "--max is a time like 2h, 30m, 90s"; deadline=$(( $(now) + _s )); fi
   command -v curl >/dev/null 2>&1 || die "curl is needed and was not found"
@@ -2001,7 +2041,7 @@ cmd_wait() {
     fi
     _t0=$(now)
     if access_token "$ORIGIN"; then
-      hreq GET "$ORIGIN/api/v1/watches/$wid?wait=$_w" "" $((_w + 8))
+      hreq GET "$ORIGIN/api/v1/watches/$wid?wait=$_w${after:+&after=$after}" "" $((_w + 8))
     else
       CODE=000
     fi
@@ -2020,6 +2060,14 @@ cmd_wait() {
             if [ -n "$wsid" ] && [ -f "$dir/sessions/$wsid.watches" ]; then printf 'D %s\n' "$wid" >> "$dir/sessions/$wsid.watches"; fi
             printf 'watch %s: denied (not yours, or gone)\n' "$wid"; return 1 ;;
         esac
+        if [ -n "$after" ]; then
+          _sq=$(num "$(jnum seq)")
+          if [ "$_sq" -gt "$after" ]; then
+            _em=$(( $(num "$(jnum every)") / 60000 ))
+            printf 'watch %s tick %s: "every %sm: tick %s". Run it again with: %s/bin/mind-checkin wait %s --after %s\n' "$wid" "$_sq" "$_em" "$_sq" "$dir" "$wid" "$_sq"
+            return 0
+          fi
+        fi
         # Still open and the answer came back at once (not a long poll): do not spin.
         [ $(( $(now) - _t0 )) -ge 2 ] || sleep 1 ;;
       404) printf 'watch %s: denied (not yours, or gone)\n' "$wid"; return 1 ;;
