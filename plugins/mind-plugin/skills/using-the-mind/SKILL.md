@@ -13,6 +13,11 @@ the house rules and says when something new has been added.
   `small` (the cheapest model).
 - **Run tests:** `request_test_run` asks the Mind to run the repo's tests on a free machine. Do not claim a test
   machine yourself while the Mind routes test runs.
+- **Know your build capacity:** `get_build_capacity` reads, per provider (claude, openai, google), the mode (single or multi),
+  the jobs allowed at once per account (a number, or "no Mind limit"), the reason (the owner's setting with its terms
+  note, or "Google terms: 1 per account"), the accounts signed in per slot and on how many pool PCs, and `buildCapacity`:
+  how many build jobs can run at once right now. Do not infer build capacity from the number of accounts; read
+  `buildCapacity`. Claude and ChatGPT are multi by default (owner decision 2026-12-01); Gemini stays 1 per account.
 - **Wait for the result:** after a request, in a top-level session, run `~/.config/mind/bin/mind-checkin status --here`.
   If it says the relay is live, end the turn: the result wakes this session. If it says anything else, or the command
   is unknown, call `wait_for_jobs` (it answers within 50 seconds; call it again). Subagents, cloud and headless
