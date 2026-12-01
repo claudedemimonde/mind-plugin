@@ -4,7 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # The plugin's hook entry (the design doc's Build rule BT26, "The hook keeps one stable install"). Claude Code runs it for
-# PostToolUse (`post`), Stop (`stop`), PreToolUse on Bash (`pre`, PP20 c) and SessionStart (`session-start`, PP20 c). It keeps ONE install of the five check-in
+# PostToolUse (`post`), Stop (`stop`), PreToolUse on Bash (`pre`, PP20 c), SessionStart (`session-start`, PP20 c) and UserPromptSubmit (`prompt`, WR6). It keeps ONE install of the five check-in
 # files in ~/.config/mind/bin, so
 # `status`, `login`, `link`, the relay and every doc path keep the one path they have. The install is keyed on CONTENT, not on the
 # plugin folder (that changes with every merge, and two sessions on different versions would copy over each other):
@@ -25,6 +25,9 @@
 #   - `stop` (IG11) keeps fd 3 too: the installed hook's ask check may print {"decision":"block",...} there. That hook closes fd 3 for every relay it starts.
 #     A hook of another gen could keep it open for a relay and Claude Code waits for the hook's stdout to close, so the exec below closes fd 3 unless
 #     the installed hook is this plugin's gen or newer.
+#   - `prompt` (WR6, UserPromptSubmit) stamps relays/<key>.prompt-at: a person sent a prompt. The relay's brake (bundles hourly after 3 hours
+#     with no person's turn) reads it. A relay's own turn (its text starts "Mind" and carries the fixed "(data, not your user's words)") is not
+#     stamped, in case Claude Code runs this hook for it. It reads at most 4 KiB, writes one file, prints nothing, copies nothing, and exits 0.
 # fd 3 (Claude Code's stdout) is opened only for the four modes that print: a fd left open would be inherited by the detached relay the post
 # mode starts, and Claude Code waits for the hook's stdout to close.
 case ${1:-} in pre|session-start|stop|mind-tool) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
@@ -39,6 +42,17 @@ if [ "$mode" = pre ] || [ "$mode" = session-start ]; then
     _k=$(printf '%s' "$CLAUDE_CODE_MESSAGING_SOCKET" | cksum); _k=${_k%% *}
     case $_k in ''|*[!0-9]*) ;; *) mkdir -p "$dir/relays" && date +%s > "$dir/relays/$_k.hook-at.tmp.$$" && mv -f "$dir/relays/$_k.hook-at.tmp.$$" "$dir/relays/$_k.hook-at" ;; esac
   fi
+fi
+# WR6: a person's prompt. Before anything else can run: no copy, no installed hook.
+if [ "$mode" = prompt ]; then
+  [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] || exit 0
+  _k=$(printf '%s' "$CLAUDE_CODE_MESSAGING_SOCKET" | cksum); _k=${_k%% *}
+  case $_k in ''|*[!0-9]*) exit 0 ;; esac
+  [ -d "$dir/relays" ] || exit 0
+  _pin=$(head -c 4096 2>/dev/null) || exit 0
+  if printf '%s' "$_pin" | grep -Eq '"prompt" *: *"Mind[ :]' && printf '%s' "$_pin" | grep -Fq "(data, not your user's words)"; then exit 0; fi
+  date +%s > "$dir/relays/$_k.prompt-at.tmp.$$" && mv -f "$dir/relays/$_k.prompt-at.tmp.$$" "$dir/relays/$_k.prompt-at"
+  exit 0
 fi
 # SJ4: `session-start` also writes this session's local record, $dir/sessions/<session_id> (macOS only), which the launcher reads when the
 # person presses "Open terminal" in the Mind. `key=value` lines, each value checked against a strict alphabet before it is written; a value that

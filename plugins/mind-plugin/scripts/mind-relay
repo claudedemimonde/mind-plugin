@@ -35,12 +35,20 @@
 #  - Job results (BT23): the hook writes `J <epoch> <jobId>...` group lines to sessions/<id>.jobs; the relay appends `D <jobId>` when an id has
 #    been reported (or retired, or dropped past 20 open ids). It never rewrites that file. The poll names the open ids (and marks them `waiting`
 #    only while the session is idle). An ended job's result is kept in relays/KEY.jended; ONE turn is posted when every job of a group has ended,
-#    at once when one FAILs, is BLOCKED or gives up, never for a cancel alone. Job turns have their own cap (12 an hour, 60 a day); a line older
-#    than 7 days is retired with one turn. Every text field comes quoted from the server, as for a message.
+#    at once when one FAILs, is BLOCKED or gives up, never for a cancel alone. Job turns have their own cap (12 an hour; WR6 removed the 60 a day).
+#    Past it, held results go out as ONE bundled turn at most every 15 minutes (hourly after 3 hours with no person's turn): the newest 30 in full,
+#    older ones as ids ("list_jobs has them"); a done-with-PR result keeps its R record. A line older than 7 days is retired with one turn. Every text
+#    field comes quoted from the server, as for a message.
 #  - Watches (BT27-BT37): `mind-checkin watch` writes `W <epoch> <watchId>` lines to relays/KEY.watches (PP20 a), the hook still to sessions/<id>.watches, which the relay keeps reading (migration); the relay appends `D <watchId>`
 #    when an id was posted or the server called it denied. The poll names the open ids (at most 20, never one it holds as fired). A fired answer
 #    (`K id fired "quoted firedText"`) is kept in relays/KEY.wended and posted in ONE turn with whatever else that poll brings: a job turn, a
-#    message turn, or a turn of its own. It shares the job-turn cap (12 an hour, 60 a day), and past it the answer is held, never re-sent. No server ack.
+#    message turn, or a turn of its own. WR1: it does NOT use the job-turn cap; its own pace is one turn carrying watches every 2 minutes
+#    (relays/KEY.wpace, stamped by every turn that carries one), a paused relay posts nothing, and a held one is never named again.
+#  - Delivered (WR3): after a turn carrying watch ids posted AND its wake was proven (a hook event of the session newer than that post, inside the
+#    wake window; a post nothing follows is a lost wake and its ids are never reported), the ids go to
+#    relays/KEY.wposted; every pass POSTs them (at most 20) to /api/v1/inbox/delivered and removes them on a 2xx (kept on any failure or a 404 from an
+#    older server). Every poll sends dlv=1 and held=N (job results, watches and notices held), and the loop writes relays/KEY.held ("N next-epoch") for
+#    `mind-checkin status --here`.
 #  - The transport is the one function post_line, for a later PowerShell variant (Windows has no nc in Git Bash).
 umask 077
 LC_ALL=C
@@ -66,6 +74,11 @@ CAP_PLAIN=4
 CAP_DAY=40
 NOTICE_TTL=86400
 FOLLOWS_MAX=10
+WPACE=$(num "${MIND_RELAY_WPACE:-}" 120)
+BUNDLE_EVERY=$(num "${MIND_RELAY_BUNDLE:-}" 900)
+BUNDLE_SLOW=$(num "${MIND_RELAY_BUNDLE_SLOW:-}" 3600)
+IDLE_BRAKE=$(num "${MIND_RELAY_IDLE_BRAKE:-}" 10800)
+DLV_RETRY=$(num "${MIND_RELAY_DLV_RETRY:-}" 60)
 PROBE_EVERY=$(num "${MIND_RELAY_PROBE:-}" 300)
 PROBE_RETRY=$(num "${MIND_RELAY_PROBE_RETRY:-}" 5)
 WAKE_WAIT=$(num "${MIND_RELAY_WAKE_WAIT:-}" 600)
@@ -91,6 +104,10 @@ case $sock in *[!A-Za-z0-9_./-]*) exit 0 ;; esac
 case $tok in *[!A-Za-z0-9_.=+/-]*) exit 0 ;; esac
 [ -S "$sock" ] || exit 0
 for t in nc curl awk sed tr date sleep kill mkdir mv; do command -v "$t" >/dev/null 2>&1 || exit 0; done
+# OpenBSD nc on Linux (Debian, Ubuntu) keeps the socket open after stdin ends until -w runs out: every post and probe took the full 5 s (2 s),
+# and the post was stamped that late. -N half-closes the socket at EOF, so the socket ends the connection at once. macOS's nc has no -N and
+# needs none (it half-closes at EOF already; its own -N takes a number, so the help line is matched by its text).
+NCN=; nc -h 2>&1 | grep -qi '^[[:space:]]*-N[[:space:]]*shutdown' && NCN=-N
 
 mkdir -p "$dir/relays" || exit 0
 pidf="$dir/relays/$key.pid"
@@ -111,11 +128,18 @@ leftf="$dir/relays/$key.left"
 lockd="$dir/relays/$key.lock"
 genf="$dir/relays/$key.gen"
 kwatchesf="$dir/relays/$key.watches"
+wpostedf="$dir/relays/$key.wposted"
+wsettlef="$dir/relays/$key.wsettle"
+wpacef="$dir/relays/$key.wpace"
+jbundlef="$dir/relays/$key.jbundle"
+heldf="$dir/relays/$key.held"
+personf="$dir/relays/$key.person-at"
+lastpostf="$dir/relays/$key.last-post"
 T=
 cleanup() {
   _p=
   [ -f "$pidf" ] && read -r _p < "$pidf"
-  if [ "$_p" = "$$" ]; then rm -f "$pidf" "$statf" "$leftf" "$polledf" "$genf"; fi
+  if [ "$_p" = "$$" ]; then rm -f "$pidf" "$statf" "$leftf" "$polledf" "$genf" "$heldf"; fi
   rmdir "$lockd" 2>/dev/null
   [ -z "$T" ] || rm -rf "$T"
 }
@@ -145,9 +169,15 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/mind-relay.XXXXXX") || exit 0
 : >> "$jendedf"
 : >> "$wendedf"
 : >> "$jpostsf"
+: >> "$wpostedf"
+: >> "$wsettlef"
 
 wr() { printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"; }
 rd() { cat "$1" 2>/dev/null; }
+# The first number in a file, 0 when there is none.
+fnum() { _fv=0; [ ! -f "$1" ] || read -r _fv < "$1" || :; case $_fv in ''|*[!0-9]*) _fv=0 ;; esac; printf '%s' "$_fv"; }
+# No person's turn seen yet on this relay: the brake of WR6 counts 3 hours from here at the earliest.
+[ -f "$personf" ] || wr "$personf" "$(date +%s)"
 
 # ---------------------------------------------------------------- reload (PP20 b)
 RELOAD_EVERY=$(num "${MIND_RELAY_RELOAD:-}" 60)
@@ -260,13 +290,16 @@ nap() {
   return 0
 }
 # The transport: one JSON text (already escaped) as a user turn, after the auth line. No reply line exists.
+# The post is stamped (and the session's idle state read) BEFORE the send: a session that wakes and runs a hook while nc is still open would
+# otherwise look older than its own post, and its wake would go unproven (WR3, the version proof).
 post_line() {
+  mark_snap
   {
     printf '{"type":"auth","token":"%s"}\n' "$tok"
     printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$1"
-  } | nc -U -w 5 "$sock" >/dev/null 2>&1 && mark_posted
+  } | nc $NCN -U -w 5 "$sock" >/dev/null 2>&1 && mark_posted
 }
-probe() { printf '{"type":"auth","token":"%s"}\n' "$tok" | nc -U -w 2 "$sock" >/dev/null 2>&1; }
+probe() { printf '{"type":"auth","token":"%s"}\n' "$tok" | nc $NCN -U -w 2 "$sock" >/dev/null 2>&1; }
 # A refused probe is tried again 3 times, 5 s apart, before the relay gives up (a busy Claude Code may miss one).
 probe_alive() {
   _pi=0
@@ -277,17 +310,21 @@ probe_alive() {
     nap "$PROBE_RETRY" || return 1
   done
 }
-# After each successful post: "epoch version", for the hook to prove the version with (the hook clears the file).
-mark_posted() {
-  # "epoch version idle window". idle = 1 when the session was idle at this moment: its Stop hook (idle-at) ran after its last tool call
-  # (busy-at). The window is the one source of truth for the hook too.
+# After each successful post, relays/KEY.posted-at, for the hook to prove the version with (the hook clears the file):
+# "epoch version idle window", all as of the moment the post began (mark_snap). idle = 1 when the session was idle then: its Stop hook (idle-at)
+# ran after its last tool call (busy-at). The window is the one source of truth for the hook too.
+mark_snap() {
+  _ps=$(date +%s)
   _ia=0; _ba=0
   read -r _ia < "$dir/relays/$key.idle-at" 2>/dev/null
   read -r _ba < "$dir/relays/$key.busy-at" 2>/dev/null
   case $_ia in ''|*[!0-9]*) _ia=0 ;; esac
   case $_ba in ''|*[!0-9]*) _ba=0 ;; esac
   _idle=0; [ "$_ia" -gt 0 ] && [ "$_ia" -ge "$_ba" ] && _idle=1
-  printf '%s %s %s %s\n' "$(date +%s)" "$version" "$_idle" "$WAKE_WAIT" > "$postedf.tmp.$$" && mv -f "$postedf.tmp.$$" "$postedf"
+}
+mark_posted() {
+  printf '%s %s %s %s\n' "$_ps" "$version" "$_idle" "$WAKE_WAIT" > "$postedf.tmp.$$" && mv -f "$postedf.tmp.$$" "$postedf"
+  wr "$lastpostf" "$_ps"
 }
 # A post into an IDLE session that no hook event (tool call or Stop) followed within the window is a missed wake; gate() pauses an unproven
 # version at two in a row. A post into a busy session is neither proof nor miss and is just cleared, like one whose version is proven by now.
@@ -305,6 +342,63 @@ settle_wakes() {
   case $_mn in ''|*[!0-9]*) _mn=0 ;; esac
   [ "$_mv" = "$version" ] || _mn=0
   wr "$missf" "$version $((_mn + 1))"
+}
+
+# WR3: ids of watches a posted turn carried wait in wsettle ("id post-epoch") until THAT post's wake is proven by round trip: a hook event of this
+# session (a tool call, busy-at, or a Stop, idle-at) newer than the post. Then they move to wposted, which report_delivered sends. A post that no
+# hook event follows within the wake window (WAKE_WAIT) is a lost wake, whatever the version's record: its ids are dropped unreported, so the
+# Mind's backstop (BT32 (3)) raises the To do. Checked every pass, so the first event after the post is seen before a later one replaces it.
+settle_watches() {
+  [ -s "$wsettlef" ] || return 0
+  [ -z "$paused" ] || return 0
+  _sh=$(fnum "$dir/relays/$key.idle-at"); _sb=$(fnum "$dir/relays/$key.busy-at")
+  [ "$_sb" -le "$_sh" ] || _sh=$_sb
+  : > "$wsettlef.ok.$$"
+  awk -v h="$_sh" -v now="$(date +%s)" -v win="$WAKE_WAIT" -v okf="$wsettlef.ok.$$" '
+    $1 !~ /^[A-Za-z0-9_-]+$/ || $2 !~ /^[0-9]+$/ { next }
+    h > $2 + 0 { print $1 >> okf; next }
+    now - $2 >= win { next }
+    { print }' "$wsettlef" > "$wsettlef.tmp.$$" 2>/dev/null && mv -f "$wsettlef.tmp.$$" "$wsettlef"
+  cat "$wsettlef.ok.$$" >> "$wpostedf"
+  rm -f "$wsettlef.ok.$$"
+}
+# WR1: seconds until the next watch turn may post (0 = now): one turn carrying watches every WPACE seconds.
+wpace_wait() {
+  _pw0=$(( $(fnum "$wpacef") + WPACE - $(date +%s) ))
+  [ "$_pw0" -gt 0 ] || _pw0=0
+  printf '%s' "$_pw0"
+}
+# WR6 brake: the epoch of the last turn that was a person's, in relays/KEY.person-at. The plugin's UserPromptSubmit hook stamps relays/KEY.prompt-at
+# on every prompt a person sends (never on a relay's own turn); once that file exists, it alone counts. A session whose hooks predate it (or a
+# connect-line machine) falls back to a proxy: activity (tool call or Stop) more than 10 minutes after this relay's own last post.
+note_person() {
+  if [ -f "$dir/relays/$key.prompt-at" ]; then
+    _na=$(fnum "$dir/relays/$key.prompt-at")
+    [ "$_na" -le "$(fnum "$personf")" ] || wr "$personf" "$_na"
+    return 0
+  fi
+  _na=$(fnum "$dir/relays/$key.idle-at"); _nb=$(fnum "$dir/relays/$key.busy-at")
+  [ "$_nb" -le "$_na" ] || _na=$_nb
+  [ "$_na" -gt "$(fnum "$personf")" ] || return 0
+  [ $((_na - $(fnum "$lastpostf"))) -gt 600 ] || return 0
+  wr "$personf" "$_na"
+}
+bundle_every() {
+  if [ $(( $(date +%s) - $(fnum "$personf") )) -ge "$IDLE_BRAKE" ]; then printf '%s' "$BUNDLE_SLOW"; else printf '%s' "$BUNDLE_EVERY"; fi
+}
+# WR7: HELD = job results held past the cap, watches held (pace or pause) and notices held; NEXT = the epoch of the next turn that may carry them.
+# Written to relays/KEY.held for `mind-checkin status --here`.
+held_note() {
+  _hw=0; [ ! -s "$wendedf" ] || _hw=$(grep -c . "$wendedf")
+  _hp=0; [ ! -s "$pendingf" ] || _hp=$(grep -c . "$pendingf")
+  HELD=$((HELDJ + _hw + _hp))
+  NEXT=0
+  if [ "$_hw" -gt 0 ]; then NEXT=$(( $(fnum "$wpacef") + WPACE )); fi
+  if [ "$HELDJ" -gt 0 ]; then
+    _hj=$(( $(fnum "$jbundlef") + $(bundle_every) ))
+    if [ "$NEXT" -eq 0 ] || [ "$_hj" -lt "$NEXT" ]; then NEXT=$_hj; fi
+  fi
+  wr "$heldf" "$HELD $NEXT"
 }
 
 # ---------------------------------------------------------------- sign-in files
@@ -407,6 +501,10 @@ PPR=
 PWAIT=
 PWATCH=
 RETRY=0
+HELD=0
+HELDJ=0
+NEXT=0
+dlv_next=0
 TOKEN=
 # get_poll WAIT TASKS -> body in $T/body, headers in $T/hdr. The poll has its own curl timeout, longer than WAIT and shorter than nginx's 60 s.
 get_poll() {
@@ -430,7 +528,7 @@ get_poll() {
   _hk=0; _hv=0; [ ! -f "$hookatf" ] || read -r _hv < "$hookatf" || :
   case $_hv in ''|*[!0-9]*) _hv=0 ;; esac
   [ "$_hv" -gt 0 ] && [ $(( $(date +%s) - _hv )) -le 600 ] && _hk=1
-  _url="$_url&hooks=$_hk"
+  _url="$_url&hooks=$_hk&dlv=1&held=$HELD"
   _m=$(($1 + 5)); [ "$_m" -le 58 ] || _m=58
   : > "$T/body"; : > "$T/hdr"
   CODE=$({
@@ -453,6 +551,46 @@ post_ack() {
     printf 'data = "%s"\n' "{${_q}relay${_q}:${_q}${relay_id}${_q},${_q}ids${_q}:[${_ids}]}"
   } | curl -sS -m 15 -K - -o "$T/body" -D "$T/hdr" -w '%{http_code}' 2>/dev/null) || CODE=000
   [ -n "$CODE" ] || CODE=000
+}
+# WR3: tell the Mind which watches this relay delivered (relay token, at most 20 ids). An id leaves wposted on a 2xx only; any failure (or a 404 from an
+# older server) keeps it, and the next try waits DLV_RETRY seconds, doubling on each failure up to 16 times that (so an older server costs a few
+# calls an hour, not one a minute). The file keeps the newest 200 ids. Runs every pass, so a relay with nothing left to poll still reports.
+report_delivered() {
+  settle_watches
+  [ -s "$wpostedf" ] || return 0
+  _rn=$(date +%s)
+  [ "$_rn" -ge "$dlv_next" ] || return 0
+  _dt=$(sh "$here/mind-checkin" token "$ORIGIN" 2>/dev/null) || _dt=
+  case $_dt in ''|*[!A-Za-z0-9_.-]*) dlv_fail "$_rn"; return 0 ;; esac
+  _ids=; _sp=; _dc=0
+  while read -r _di; do
+    case $_di in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+    [ ${#_di} -le 64 ] || continue
+    case " $_sp " in *" $_di "*) continue ;; esac
+    [ "$_dc" -lt 20 ] || break
+    _ids="${_ids:+$_ids,}\\\"$_di\\\""; _sp="$_sp $_di"; _dc=$((_dc + 1))
+  done < "$wpostedf"
+  if [ -z "$_sp" ]; then : > "$wpostedf"; return 0; fi
+  _q='\"'
+  _dcode=$({
+    printf 'url = "%s/api/v1/inbox/delivered"\nrequest = "POST"\nheader = "Content-Type: application/json"\n' "$ORIGIN"
+    printf 'header = "Authorization: Bearer %s"\n' "$_dt"
+    printf 'data = "%s"\n' "{${_q}watches${_q}:[${_ids}]}"
+  } | curl -sS -m 15 -K - -o /dev/null -w '%{http_code}' 2>/dev/null) || _dcode=000
+  case $_dcode in
+    2??)
+      dlv_wait=0
+      awk -v ids="$_sp " 'index(ids, " " $1 " ") == 0' "$wpostedf" > "$wpostedf.tmp.$$" 2>/dev/null && mv -f "$wpostedf.tmp.$$" "$wpostedf"
+      ;;
+    *) dlv_fail "$_rn" ;;
+  esac
+}
+dlv_wait=0
+dlv_fail() {
+  if [ "$dlv_wait" -lt "$DLV_RETRY" ]; then dlv_wait=$DLV_RETRY; else dlv_wait=$((dlv_wait * 2)); fi
+  [ "$dlv_wait" -le $((DLV_RETRY * 16)) ] || dlv_wait=$((DLV_RETRY * 16))
+  dlv_next=$(($1 + dlv_wait))
+  tail -n 200 "$wpostedf" > "$wpostedf.tmp.$$" 2>/dev/null && mv -f "$wpostedf.tmp.$$" "$wpostedf"
 }
 retry_after() { sed -n -E 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]: *([0-9]+).*/\1/p' "$T/hdr" | head -n 1; }
 
@@ -852,15 +990,29 @@ jobs_close_settled() {
     grep -qx -- "D $1" "$dir/sessions/$_ds.jobs" 2>/dev/null || printf 'D %s\n' "$1" >> "$dir/sessions/$_ds.jobs"
   done
 }
-# Job turns have their own cap, apart from the notice caps: 12 an hour, 60 a day.
+# Job turns have their own cap, apart from the notice caps: 12 an hour (WR6 removed the 60 a day; past the cap, results go out bundled).
 job_caps_ok() {
-  awk -v now="$(date +%s)" '{ if (now - $1 < 86400) d++; if (now - $1 < 3600) h++ } END { exit !(d < 60 && h < 12) }' "$jpostsf"
+  awk -v now="$(date +%s)" '{ if (now - $1 < 3600) h++ } END { exit !(h < 12) }' "$jpostsf"
 }
 job_posted() {
   printf '%s\n' "$(date +%s)" >> "$jpostsf"
   tail -n 100 "$jpostsf" > "$jpostsf.tmp.$$" 2>/dev/null && mv -f "$jpostsf.tmp.$$" "$jpostsf"
 }
-# One turn for a group: a line per held result. Returns 1 when it could not post (paused, over the cap, or the socket refused).
+# After a job turn posted: a done-with-PR result becomes R <epoch> <id> (the PR is still followed, JO6); every other one is closed with D.
+jobs_posted_ids() { # sid ids...
+  _ts=$1; shift
+  _dl=; _tn=$(date +%s)
+  for _ti in "$@"; do
+    if [ "$(awk -F"$TAB" -v id="$_ti" '$1 == id { print $5; exit }' "$jendedf")" = 1 ]; then
+      printf 'R %s %s\n' "$_tn" "$_ti" >> "$dir/sessions/$_ts.jobs"
+      jobs_uncache "$_ti"
+    else _dl="$_dl $_ti"; fi
+  done
+  # shellcheck disable=SC2086
+  [ -z "$_dl" ] || jobs_close_ids "$_ts" $_dl
+}
+# One turn for a group: a line per held result. Returns 1 when it could not post (paused, or the socket refused), 3 when over the hourly cap
+# (the caller keeps the group for the bundle).
 jobs_turn() { # sid ids...
   _ts=$1; shift
   _text=; _used=
@@ -872,21 +1024,48 @@ jobs_turn() { # sid ids...
   done
   [ -n "$_used" ] || return 0
   [ -z "$paused" ] || return 1
-  job_caps_ok || return 1
+  job_caps_ok || return 3
   # A held watch result rides this turn: one turn per poll (BT31).
   watch_text
   if ! post_line "Mind jobs $PREAMBLE:\\n$_text${WIDS:+\\n\\n$WTEXT}"; then fail || exit 0; return 1; fi
   job_posted
-  # JO6: a done-with-PR result becomes R <epoch> <id> (the PR is still followed); every other one is closed with D.
-  _dl=; _tn=$(date +%s)
-  for _ti in $_used; do
-    if [ "$(awk -F"$TAB" -v id="$_ti" '$1 == id { print $5; exit }' "$jendedf")" = 1 ]; then
-      printf 'R %s %s\n' "$_tn" "$_ti" >> "$dir/sessions/$_ts.jobs"
-      jobs_uncache "$_ti"
-    else _dl="$_dl $_ti"; fi
-  done
   # shellcheck disable=SC2086
-  [ -z "$_dl" ] || jobs_close_ids "$_ts" $_dl
+  jobs_posted_ids "$_ts" $_used
+  [ -z "$WIDS" ] || watch_done
+}
+# WR6: results held past the hourly cap ($T/jheld: "sid id id..." per group) go out as ONE turn, at most every 15 minutes (hourly after 3 hours
+# with no person's turn): one line each, oldest first; the newest 30 in full, older ones as ids. A done-with-PR result keeps its R record.
+BUNDLED=
+jobs_bundle() {
+  BUNDLED=
+  [ -s "$T/jheld" ] || return 0
+  [ -z "$paused" ] || return 0
+  _bn=$(date +%s)
+  [ $((_bn - $(fnum "$jbundlef"))) -ge "$(bundle_every)" ] || return 0
+  : > "$T/bun"
+  while read -r _bs _brest; do
+    for _bj in $_brest; do
+      awk -F"$TAB" -v id="$_bj" '$1 == id { printf "%s\t%s\t%s\t%s\n", $3, $1, $4, $5; exit }' "$jendedf" >> "$T/bun"
+    done
+  done < "$T/jheld"
+  [ -s "$T/bun" ] || return 0
+  sort -n -t "$TAB" -k1,1 "$T/bun" | awk -F"$TAB" '!seen[$2]++' > "$T/bun.s"
+  _bt=$(grep -c . "$T/bun.s")
+  _bk=$((_bt - 30)); [ "$_bk" -gt 0 ] || _bk=0
+  _text=; _more=; _bc=0
+  while IFS=$TAB read -r _be _bid _bln _bpr; do
+    _bc=$((_bc + 1))
+    if [ "$_bc" -le "$_bk" ]; then _more="${_more:+$_more, }$_bid"; else _text="${_text:+$_text\\n}- $(jesc "$_bln")"; fi
+  done < "$T/bun.s"
+  [ -z "$_more" ] || _text="- and $_bk more: $_more; list_jobs has them${_text:+\\n$_text}"
+  watch_text
+  if ! post_line "Mind jobs $PREAMBLE:\\n$_text${WIDS:+\\n\\n$WTEXT}"; then fail || exit 0; return 0; fi
+  wr "$jbundlef" "$_bn"
+  BUNDLED=1
+  while read -r _bs _brest; do
+    # shellcheck disable=SC2086
+    jobs_posted_ids "$_bs" $_brest
+  done < "$T/jheld"
   [ -z "$WIDS" ] || watch_done
 }
 # JO6: one turn for a red PR, per (id, nudgeAt). The key goes in the file of the session that holds the id's R line, so a restart does not
@@ -917,7 +1096,8 @@ jobs_retire() { # sid ids...
 JOBPOLL=
 JOBPR=
 jobs_flush() {
-  JOBPOLL=; JOBPR=
+  JOBPOLL=; JOBPR=; HELDJ=
+  : > "$T/jheld"
   jobs_stream
   jobs_plan > "$T/jplan"
   while read -r _t _s _rest; do
@@ -927,10 +1107,15 @@ jobs_flush() {
       W) JOBPOLL=${JOBPOLL:+$JOBPOLL,}$_s ;;
       X) JOBPR=${JOBPR:+$JOBPR,}$_s ;;
       Q) jobs_close_ids $_s $_rest ;;
-      P) jobs_turn $_s $_rest ;;
+      P) jobs_turn $_s $_rest || { [ $? -ne 3 ] || printf '%s %s\n' "$_s" "$_rest" >> "$T/jheld"; } ;;
       R) jobs_retire $_s $_rest ;;
     esac
   done < "$T/jplan"
+  jobs_bundle
+  HELDJ=0
+  if [ -s "$T/jheld" ] && [ -z "$BUNDLED" ]; then
+    while read -r _hs _hr; do for _hi in $_hr; do HELDJ=$((HELDJ + 1)); done; done < "$T/jheld"
+  fi
   return 0
 }
 # After a poll: what the server said about the jobs. Denied ids are closed; an ended result is held (jended) until its group posts.
@@ -1021,13 +1206,13 @@ watch_close() {
   done
   watches_uncache "$1"
 }
-# Sets WTEXT (JSON text, led by the fixed preamble) and WIDS from the held fired results, at most 20. Both stay empty while paused or over the
-# job-turn cap, so a held result is neither sent nor lost.
+# Sets WTEXT (JSON text, led by the fixed preamble) and WIDS from the held fired results, at most 20. Both stay empty while paused or inside the
+# 2-minute watch pace (WR1), so a held result is neither sent nor lost.
 watch_text() {
   WTEXT=; WIDS=
   [ -s "$wendedf" ] || return 0
   [ -z "$paused" ] || return 0
-  job_caps_ok || return 0
+  [ "$(wpace_wait)" = 0 ] || return 0
   _wc=0
   while IFS=$TAB read -r _wi _we _wl; do
     [ "$_wc" -lt 20 ] || break
@@ -1037,10 +1222,12 @@ watch_text() {
   done < "$wendedf"
   [ -z "$WIDS" ] || WTEXT="Mind watches $PREAMBLE:\\n$WTEXT"
 }
-# The ids of a posted turn are closed (D) in their session files.
+# The ids of a posted turn are closed (D) in their session files, remembered for the delivered report once the wake settles (WR3), and the watch pace restarts.
 watch_done() {
   watches_stream
-  for _wi in $WIDS; do watch_close "$_wi"; done
+  _wt=$(fnum "$lastpostf"); [ "$_wt" -gt 0 ] || _wt=$(date +%s)
+  for _wi in $WIDS; do watch_close "$_wi"; printf '%s %s\n' "$_wi" "$_wt" >> "$wsettlef"; done
+  wr "$wpacef" "$(date +%s)"
   WIDS=
 }
 # A turn of its own for held results, when no other turn of this poll carried them. Returns 1 when it could not post.
@@ -1048,7 +1235,6 @@ watches_flush() {
   watch_text
   [ -n "$WIDS" ] || return 0
   if ! post_line "$WTEXT"; then fail || exit 0; return 1; fi
-  job_posted
   watch_done
 }
 # After a poll: denied ids are closed; a fired result is held (wended) until a turn posts it.
@@ -1111,13 +1297,24 @@ adopt_old() {
         awk -F"$TAB" -v id="$_ei" '$1 == id { f = 1 } END { exit !f }' "$wendedf" || printf '%s\n' "$_el" >> "$wendedf"
       done < "$dir/relays/$_ok.wended"
     fi
+    # WR8: the job posts (the hourly cap), the watch ids still to report, the watch pace and the bundle stamp come along.
+    for _af in jposts wposted wsettle; do
+      [ -f "$dir/relays/$_ok.$_af" ] && cat "$dir/relays/$_ok.$_af" >> "$dir/relays/$key.$_af"
+    done
+    for _af in wpace jbundle; do
+      _ov=$(fnum "$dir/relays/$_ok.$_af")
+      [ "$_ov" -le "$(fnum "$dir/relays/$key.$_af")" ] || wr "$dir/relays/$key.$_af" "$_ov"
+    done
     [ -f "$dir/relays/$_ok.delivered" ] && cat "$dir/relays/$_ok.delivered" >> "$deliveredf"
     [ -f "$dir/relays/$_ok.posts" ] && cat "$dir/relays/$_ok.posts" >> "$postsf"
-    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wended
+    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".held
   done
   sort -n "$postsf" 2>/dev/null | tail -n 100 > "$postsf.tmp.$$" && mv -f "$postsf.tmp.$$" "$postsf"
   tail -n 200 "$deliveredf" > "$deliveredf.tmp.$$" 2>/dev/null && mv -f "$deliveredf.tmp.$$" "$deliveredf"
   sort -n "$pendingf" 2>/dev/null > "$pendingf.tmp.$$" && mv -f "$pendingf.tmp.$$" "$pendingf"
+  sort -n "$jpostsf" 2>/dev/null | tail -n 100 > "$jpostsf.tmp.$$" && mv -f "$jpostsf.tmp.$$" "$jpostsf"
+  sort -u "$wpostedf" 2>/dev/null > "$wpostedf.tmp.$$" && mv -f "$wpostedf.tmp.$$" "$wpostedf"
+  sort -u "$wsettlef" 2>/dev/null > "$wsettlef.tmp.$$" && mv -f "$wsettlef.tmp.$$" "$wsettlef"
   trim_pending
 }
 # Files of relays that are gone and were last touched more than 25 hours ago (a notice lives 24 hours, and the 40-a-day count 24):
@@ -1150,6 +1347,7 @@ while :; do
   maybe_reload
   settle_wakes
   gate
+  note_person
   IDS=; NIDS=
   : > "$T/noticeack"
   _now=$(date +%s)
@@ -1159,11 +1357,14 @@ while :; do
   fi
   find_origin || exit 0 # signed out, or not holding a relay token
   pending_expire
+  # WR3: watches this relay delivered (wake settled) are reported before anything else, also when nothing is left to poll.
+  report_delivered
   # Held notices that are due (3 minutes old, or urgent) go out before anything else.
   post_due_notices
   # BT23: held job results that are due go out, and the open job ids to poll come out of the same pass.
   jobs_flush
   watches_flush
+  held_note
   watches_stream
   WATCHPOLL=$(watches_open | tr '\n' ',')
   WATCHPOLL=${WATCHPOLL%,}
@@ -1172,7 +1373,7 @@ while :; do
     # Nothing to poll for. The loop is healthy, signed in and listening: `mind-checkin status --here` reads this stamp.
     wr "$polledf" "$(date +%s)"
     # A held job result (over the job cap) is tried again soon.
-    if [ -s "$jendedf" ] || [ -s "$wendedf" ]; then nap 5 || exit 0; else nap 15 || exit 0; fi
+    if [ -s "$jendedf" ] || [ -s "$wendedf" ] || [ -s "$wpostedf" ] || [ -s "$wsettlef" ]; then nap 5 || exit 0; else nap 15 || exit 0; fi
     continue
   fi
   TOKEN=$(sh "$here/mind-checkin" token "$ORIGIN" 2>/dev/null) || TOKEN=
@@ -1183,6 +1384,11 @@ while :; do
   _nw=$(notice_wait)
   # (A value of 0 means due but not allowed to post, a cap: keep the normal wait rather than polling every 2 s.)
   if [ -n "$_nw" ] && [ "$_nw" -gt 0 ] && [ "$_nw" -lt "$_pw" ]; then _pw=$_nw; [ "$_pw" -ge 2 ] || _pw=2; fi
+  # Held watches or job results (WR1, WR6): never wait past the moment their turn may post.
+  if [ "$NEXT" -gt 0 ] && [ -z "$paused" ]; then
+    _hd=$((NEXT - $(date +%s)))
+    if [ "$_hd" -gt 0 ] && [ "$_hd" -lt "$_pw" ]; then _pw=$_hd; [ "$_pw" -ge 2 ] || _pw=2; fi
+  fi
   # BT23: the ids marked waiting are only those of a session that is idle (and never while paused).
   PJOBS=$JOBPOLL; PPR=$JOBPR; PWAIT=
   if [ -z "$paused" ] && session_idle; then PWAIT=$JOBPOLL; fi
@@ -1222,7 +1428,7 @@ while :; do
       if ! post_line "$TEXT"; then fail || exit 0; continue; fi
       remember "$IDS $NIDS"
       [ -z "$NIDS" ] || forget_pending "$NIDS"
-      [ -z "$WIDS" ] || { job_posted; watch_done; }
+      [ -z "$WIDS" ] || watch_done
     fi
   fi
   # No message went out: the held notices may be due now (an urgent one arrived, or they are old enough).

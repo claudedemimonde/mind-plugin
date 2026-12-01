@@ -896,6 +896,21 @@ cmd_here() {
   return 0
 }
 
+# WR7: after `status --here`'s verdict, one more line when this socket's relay holds anything (relays/KEY.held, "N next-epoch", written by the relay on every pass).
+here_held() {
+  sock_key || return 0
+  _hn=0; _hx=0
+  [ -f "$dir/relays/$HK.held" ] && read -r _hn _hx < "$dir/relays/$HK.held" || :
+  case $_hn in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_hn" -gt 0 ] || return 0
+  case $_hx in ''|*[!0-9]*) _hx=0 ;; esac
+  if [ "$_hx" -gt 0 ]; then
+    _ht=$(date -r "$_hx" +%H:%M 2>/dev/null || date -d "@$_hx" +%H:%M 2>/dev/null) || _ht=
+    [ -z "$_ht" ] || { printf 'relay holding %s (cap): next turn at %s\n' "$_hn" "$_ht"; return 0; }
+  fi
+  printf 'relay holding %s (cap)\n' "$_hn"
+}
+
 # The machine checks 1-5 and 10, shared by `doctor` and the setup header (PP21). They read $TMP/origins (signed_in_origins) and append to
 # $TMP/checks. No network call and no Claude Code child process.
 machine_checks_early() {
@@ -1163,7 +1178,7 @@ json_esc() { printf '%s' "$1" | tr -d '\000-\036\177' | sed -e 's/\\/\\\\/g' -e 
 # The doctor: per signed-in origin, a mark (ok or !!) and the fix for each thing that can be wrong.
 cmd_status() {
   test_it=0
-  case ${1:-} in --here) cmd_here; return 0 ;; --test) test_it=1 ;; '') ;; *) die "unknown option $1" ;; esac
+  case ${1:-} in --here) cmd_here; here_held; return 0 ;; --test) test_it=1 ;; '') ;; *) die "unknown option $1" ;; esac
   init_tmp
   signed_in_origins > "$TMP/origins"
   sp=$(settings_path)
@@ -1752,6 +1767,16 @@ cmd_watch() {
   [ -z "$until" ] || _body="$_body,\"until\":\"$until\""
   [ -z "$note" ] || _body="$_body,\"note\":\"$_nj\""
   [ -z "$task" ] || _body="$_body,\"taskId\":\"$task\""
+  # WR5: with no --task, the first task this session is bound to (sessions/<id>.bind) goes as defaultTaskId; the server uses it only when the task is live.
+  if [ -z "$task" ] && [ -n "$wsid" ]; then
+    live_bindings "$wsid" > "$TMP/wb"
+    while IFS=$TAB read -r _wbs _wbt; do
+      case $_wbt in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+      [ ! -s "$(odir "$ORIGIN")/servers" ] || grep -qx -- "$_wbs" "$(odir "$ORIGIN")/servers" 2>/dev/null || continue
+      _body="$_body,\"defaultTaskId\":\"$_wbt\""
+      break
+    done < "$TMP/wb"
+  fi
   _body="$_body}"
   hreq POST "$ORIGIN/api/v1/watches" "$(printf '%s' "$_body" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
   case $CODE in 2??) ;; *) watch_refused "$CODE" ;; esac
@@ -1765,6 +1790,7 @@ cmd_watch() {
     return 0
   fi
   printf 'watch %s: %s\n' "$wid" "${wstate:-open}"
+  [ -n "$(jstr taskId)" ] || printf 'no task: if this wake is lost, the Mind can only show it on Build.\n'
   _wait="$dir/bin/mind-checkin wait $wid"
   if [ -z "$HK" ]; then
     if [ -n "$wsid" ] && [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
@@ -1829,6 +1855,22 @@ cmd_watches() {
   done < "$TMP/wids"
 }
 
+# WR3: after `wait` printed a fired watch, tell the Mind it was delivered (relay token; up to 3 tries, only after no answer, a 5xx, a 429 or a 401: a 400,
+# 403 or 404 (an older server has no such route) will not change, and the session's wake waits on this). A failure changes nothing: not the output, not the exit status.
+wait_delivered() {
+  _wdn=0
+  _wdb=$(printf '{"watches":["%s"]}' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+  while [ "$_wdn" -lt 3 ]; do
+    if access_token "$ORIGIN"; then
+      hreq POST "$ORIGIN/api/v1/inbox/delivered" "$_wdb" 10
+      case $CODE in 2??|400|403|404) return 0 ;; esac
+      if [ "$CODE" = 401 ] && lock_take "$dir/checkin.lock"; then wr "$(odir "$ORIGIN")/access_exp" 0; lock_release; fi
+    fi
+    _wdn=$((_wdn + 1))
+    [ "$_wdn" -ge 3 ] || sleep "${_bmin:-5}"
+  done
+  return 0
+}
 # BT37: long-polls until the watch fires (or `until` passes: the server fires it as timed out), prints one line, exits 0. Meant to run as a
 # background Bash command: Claude Code wakes the session when it ends. --max D stops waiting sooner (exit 0, "still open").
 cmd_wait() {
@@ -1868,7 +1910,9 @@ cmd_wait() {
           fired)
             wsid=$(session_id)
             if [ -n "$wsid" ] && [ -f "$dir/sessions/$wsid.watches" ]; then printf 'D %s\n' "$wid" >> "$dir/sessions/$wsid.watches"; fi
-            printf 'watch %s fired: %s\n' "$wid" "$(fired_text)"; return 0 ;;
+            printf 'watch %s fired: %s\n' "$wid" "$(fired_text)"
+            wait_delivered "$wid"
+            return 0 ;;
           denied)
             wsid=$(session_id)
             if [ -n "$wsid" ] && [ -f "$dir/sessions/$wsid.watches" ]; then printf 'D %s\n' "$wid" >> "$dir/sessions/$wsid.watches"; fi
