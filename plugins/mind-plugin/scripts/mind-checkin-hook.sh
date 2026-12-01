@@ -98,6 +98,16 @@ relay_ensure() {
   [ -f "$here/mind-relay" ] || return 0
   # Only a sign-in that holds a RELAY token gets one; a check-in-only sign-in starts nothing.
   grep -qx 'mind:relay' "$dir"/origins/*/scope 2>/dev/null || return 0
+  # D-826: a MIND_URL this computer is not signed in to would start a relay that exits at once, on every tool call.
+  if [ -n "${MIND_URL:-}" ]; then
+    _mo=$(printf '%s' "$MIND_URL" | sed -n -E 's|^([Hh][Tt][Tt][Pp][Ss]?://[^/?#]+).*|\1|p' | tr 'A-Z' 'a-z')
+    # Only that origin's own relay sign-in counts (mind-relay's find_origin): a check-in-only or signed-out folder would start a relay that exits.
+    _mf=
+    for _md in "$dir"/origins/*/; do
+      [ -s "$_md/refresh" ] && grep -qx 'mind:relay' "$_md/scope" 2>/dev/null && grep -qixF -- "$_mo" "$_md/origin" 2>/dev/null && { _mf=1; break; }
+    done
+    [ -n "$_mo" ] && [ -n "$_mf" ] || return 0
+  fi
   if ! mkdir "$dir/relays/$_rk.lock" 2>/dev/null; then
     # A claim older than a minute belongs to a start that died.
     if [ -n "$(find "$dir/relays/$_rk.lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rm -rf "$dir/relays/$_rk.lock"; mkdir "$dir/relays/$_rk.lock" 2>/dev/null || return 0; else return 0; fi

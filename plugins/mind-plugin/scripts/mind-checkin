@@ -188,7 +188,7 @@ access_token() {
   wr "$_d/access" "$_access"
   wr "$_d/access_exp" $(( $(now) + $(num "$(jnum expires_in)") ))
   wr "$_d/backoff_until" 0
-  save_repos
+  save_repos "$_d"
   save_gen "$(odir "$1")" # per origin, also for a launcher refresh (TSUB): check 12 reads origins/<o>/gen
   lock_release
   TOKEN=$_access
@@ -486,10 +486,11 @@ detect_plugin_names() {
   done | sort -u | while IFS=$TAB read -r _p _path; do
     for _f in "$_path/.mcp.json" "$_path/.claude-plugin/plugin.json"; do
       [ -f "$_f" ] || continue
-      # PP28: a url that starts ${MIND_URL} counts as the origin being linked (the awk takes MIND_PLUGIN_PREFIX).
+      # PP28: in the mind-plugin plugin only, a url that starts ${MIND_URL} counts as the origin being linked (the awk takes MIND_PLUGIN_PREFIX).
       grep -qiF -e "$1" -e '${MIND_URL}' "$_f" 2>/dev/null || continue
       case $_f in *.mcp.json) _m=plugin-servers ;; *) _m=servers ;; esac
-      MIND_PLUGIN_PREFIX=1 MIND_MODE=$_m MIND_ORIGIN="$1" awk -f "$here/mind-checkin-settings.awk" "$_f" 2>/dev/null | while IFS= read -r _s; do
+      _pp=; [ "$_p" != mind-plugin ] || _pp=1 # D-826: only the mind-plugin plugin's own ${MIND_URL} url counts
+      MIND_PLUGIN_PREFIX=$_pp MIND_MODE=$_m MIND_ORIGIN="$1" awk -f "$here/mind-checkin-settings.awk" "$_f" 2>/dev/null | while IFS= read -r _s; do
         printf '%s\tplugin %s\n' "$(slug "plugin_${_p}_${_s}")" "$_p"
       done
     done
@@ -601,9 +602,9 @@ cmd_login() {
   if [ -n "$launcher" ] && [ "$got" != "$LAUNCHER_SCOPE" ]; then die "the server did not return a launcher token (this Mind may be too old). Nothing was stored."; fi
   if [ "$got" != "$asked" ] && [ "$got" != "$SCOPE" ]; then die "the server returned a token that is not a check-in token. Nothing was stored."; fi
   tokok "$access" && tokok "$refresh" || die "the server returned a token that cannot be stored. Nothing was stored."
-  save_repos
   d=$(odir "$origin")
   mkdir -p "$d" "$dir/sessions" "$dir/stamps" || die "cannot write to $dir"
+  save_repos "$d"
   wr "$d/origin" "$origin"
   save_gen "$d"
   if [ -n "$launcher" ]; then
@@ -930,7 +931,13 @@ machine_checks_early() {
       chk 3 ok repo-settings "$_rs lists a Mind marketplace with autoUpdate, enables the plugin and sets env.MIND_URL"
     else
       plugin_mkt
-      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$(head -n 1 "$TMP/origins" 2>/dev/null || :)\"} to $_rs"
+      # D-826: the Mind whose repo list holds this repo; the first signed-in origin only when none does.
+      _fo=
+      while IFS= read -r _oo; do
+        grep -qixF -- "$_slug" "$(odir "$_oo")/repos" 2>/dev/null && { _fo=$_oo; break; }
+      done < "$TMP/origins"
+      [ -n "$_fo" ] || _fo=$(head -n 1 "$TMP/origins" 2>/dev/null || :)
+      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$_fo\"} to $_rs"
     fi
   fi
   # 4: the installed scripts are the newest plugin's.
@@ -975,7 +982,7 @@ machine_check_mind_url() {
   if [ -z "${MIND_URL:-}" ]; then
     if [ -n "$_slug" ] && grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 11 '!!' mind-url "MIND_URL is not set, so the plugin's MCP server cannot start in this repo" "$_fix11"
     else chk 11 -- mind-url "MIND_URL is not set, and this repository is not one of the Mind's"; fi
-  elif [ "$(origin_of "$MIND_URL")" = "$MIND_URL" ] && origin_ok "$MIND_URL"; then chk 11 ok mind-url "this repo names its Mind: $MIND_URL"
+  elif [ "$(origin_of "$MIND_URL")" = "$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')" ] && origin_ok "$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')"; then chk 11 ok mind-url "this repo names its Mind: $MIND_URL"
   else chk 11 '!!' mind-url "MIND_URL ($MIND_URL) is not a plain origin (no path, no trailing slash, https:// unless local)" "$_fix11"; fi
 }
 machine_check_path() {
@@ -1031,6 +1038,10 @@ save_repos() {
   { jstr repos | tr ' ' '\n' | grep -E '^[a-z0-9._-]+/[a-z0-9._-]+$' | head -n 200; } > "$TMP/repos.new" 2>/dev/null || :
   mkdir -p "$dir" 2>/dev/null
   (umask 077; cp "$TMP/repos.new" "$dir/repos.tmp.$$") 2>/dev/null && chmod 600 "$dir/repos.tmp.$$" 2>/dev/null && mv -f "$dir/repos.tmp.$$" "$dir/repos" 2>/dev/null || rm -f "$dir/repos.tmp.$$"
+  # D-826: also per origin ($1 = the origin's folder), so check 3's fix can name the Mind whose list holds this repo.
+  if [ -n "${1:-}" ] && [ -d "$1" ]; then
+    (umask 077; cp "$TMP/repos.new" "$1/repos.tmp.$$") 2>/dev/null && chmod 600 "$1/repos.tmp.$$" 2>/dev/null && mv -f "$1/repos.tmp.$$" "$1/repos" 2>/dev/null || rm -f "$1/repos.tmp.$$"
+  fi
   return 0
 }
 
