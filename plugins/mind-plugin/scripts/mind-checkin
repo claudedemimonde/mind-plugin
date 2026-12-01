@@ -774,6 +774,16 @@ no_relay_platform() {
 stamp() { _sv=0; [ -f "$1" ] && read -r _sv < "$1"; num "$_sv"; } # the epoch in a stamp file, 0 when there is none
 NOWAKE_TAIL='wakes use: mind-checkin wait <id> (run in the background)'
 
+# 0 when THIS session waits on something a relay would wake it for: an open watch (W with no D), an open Mind job (an id on a J line with
+# no D line), or a followed or bound task. Mirrors what makes the hook start a relay, minus entries that are already closed.
+session_waits() {
+  _ws=$(session_id)
+  [ -n "$(open_watch_ids "$_ws" "$HK")" ] && return 0
+  [ -n "$_ws" ] || return 1
+  [ -s "$dir/sessions/$_ws.follow" ] || [ -s "$dir/sessions/$_ws.bind" ] && return 0
+  [ -s "$dir/sessions/$_ws.jobs" ] || return 1
+  awk '$1 == "J" { for (i = 3; i <= NF; i++) j[$i] = 1; next } $1 == "D" { delete j[$2] } END { for (k in j) exit 0; exit 1 }' "$dir/sessions/$_ws.jobs"
+}
 # Checks 6-8, for THIS session's socket. They key the relay the way the hook does and never look at another session's.
 session_checks() {
   if ! sock_key; then
@@ -812,8 +822,15 @@ session_checks() {
   [ ! -f "$dir/relays/$HK.pid" ] || read -r _rp < "$dir/relays/$HK.pid" || :
   case $_rp in ''|*[!0-9]*) _rp= ;; esac
   if [ -z "$_rp" ] || ! kill -0 "$_rp" 2>/dev/null; then
-    chk 7 '!!' relay "no relay runs for this session" "the next tool call starts one, or $NOWAKE_TAIL"
-    chk 8 -- wake "no relay runs for this session"
+    # No relay. That is a fault only when this session waits on something the relay would wake it for: the hook starts a relay only
+    # then (a watch, a Mind job, a followed or bound task), so a session that waits on nothing has none, by design.
+    if session_waits; then
+      chk 7 '!!' relay "this session waits on Mind work (a watch, a job or a task) but no relay runs, so it will not be woken" "a tool call or the end of this turn restarts the relay within about a minute; until then, $NOWAKE_TAIL"
+      chk 8 -- wake "no relay runs for this session"
+    else
+      chk 7 -- relay "no relay yet, and none is needed: this session waits on nothing. One starts by itself when it sets a watch, requests a Mind job or follows a task"
+      chk 8 -- wake "nothing to wake this session for yet"
+    fi
     return 0
   fi
   _pat=$(stamp "$dir/relays/$HK.polled-at")
