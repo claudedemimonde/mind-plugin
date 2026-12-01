@@ -2,7 +2,7 @@
   "mcpServers": {
     "mind": {
       "type": "http",
-      "url": "https://mind.wideopen.dev/mcp",
+      "url": "${MIND_URL}/mcp",
       "headers": {
         "X-Mind-Session-Url": "https://claude.ai/code/${CLAUDE_CODE_BRIDGE_SESSION_ID:-}"
       }

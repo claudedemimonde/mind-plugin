@@ -46,6 +46,7 @@ LAUNCHER_SCOPE=mind:launcher
 TSUB= # "" for the check-in or relay folder of an origin, "/launcher" for its launcher folder (FS6)
 MARKER=mind-checkin-hook.sh
 DEFAULT_SERVER=project-mind-hosted
+PLUGIN_SERVER=plugin_mind-plugin_mind # the plugin's MCP server name; the same under every Mind (PP34)
 TAB=$(printf '\t')
 TMP=
 HELD_LOCK=
@@ -90,18 +91,26 @@ selected_origin() {
 }
 
 # Sets ORIGIN to the origin whose folder names this MCP server (narrowed to MIND_URL's when set).
+# PP34: the plugin's name may be listed by several origins; MIND_URL picks one. With none set, a name in several origins is refused (never a guess).
 origin_for_server() {
   ORIGIN=
   _sel=$(selected_origin)
+  _found=; _nf=0
   for _d in "$dir"/origins/*/; do
     [ -f "$_d/servers" ] && grep -qx -- "$1" "$_d/servers" 2>/dev/null || continue
     _o=$(rd "$_d/origin")
     origin_ok "$_o" || continue
     if [ -n "${MIND_URL:-}" ] && [ "$_o" != "$_sel" ]; then continue; fi
-    ORIGIN=$_o
-    return 0
+    [ -n "$_found" ] || _found=$_o
+    _nf=$((_nf + 1))
   done
-  return 1
+  if [ "$_nf" -gt 1 ]; then
+    printf 'mind-checkin: %s is linked to several Minds and MIND_URL is not set, so nothing was sent. Set "env": {"MIND_URL": "<this repo'"'"'s Mind>"} in the repo'"'"'s .claude/settings.json (doctor check 11).\n' "$1" >&2
+    return 1
+  fi
+  [ -n "$_found" ] || return 1
+  ORIGIN=$_found
+  return 0
 }
 
 # ---------------------------------------------------------------- lock and http
@@ -394,6 +403,9 @@ cmd_hello_send() {
   fi
   _sum=$(printf '%s\n%s' "$title" "$snippet" | cksum); _sum=${_sum%% *}
   mkdir -p "$dir/sessions" 2>/dev/null
+  # PP34: the plugin's name may sit in several origins' lists; its bindings go only to the origin a send would pick (MIND_URL's, or the one
+  # origin that lists it). Worked out before the loop: origin_for_server sets _o.
+  _pown=; if origin_for_server "$PLUGIN_SERVER" 2>/dev/null; then _pown=$ORIGIN; fi
   while IFS= read -r _o; do
     access_token "$_o" || continue
     _ids=
@@ -402,6 +414,7 @@ cmd_hello_send() {
       case $_task in ''|*[!A-Za-z0-9_-]*) continue ;; esac
       [ "$_n" -lt 20 ] || break
       grep -qxF -- "$_srv" "$(odir "$_o")/servers" 2>/dev/null || continue
+      if [ "$_srv" = "$PLUGIN_SERVER" ] && [ "$_o" != "$_pown" ]; then continue; fi
       _ids="$_ids${_ids:+,}\"$_task\""; _n=$((_n + 1))
     done <<HELLO_EOF
 $(live_bindings "$sid")
@@ -473,9 +486,10 @@ detect_plugin_names() {
   done | sort -u | while IFS=$TAB read -r _p _path; do
     for _f in "$_path/.mcp.json" "$_path/.claude-plugin/plugin.json"; do
       [ -f "$_f" ] || continue
-      grep -qiF -- "$1" "$_f" 2>/dev/null || continue
+      # PP28: a url that starts ${MIND_URL} counts as the origin being linked (the awk takes MIND_PLUGIN_PREFIX).
+      grep -qiF -e "$1" -e '${MIND_URL}' "$_f" 2>/dev/null || continue
       case $_f in *.mcp.json) _m=plugin-servers ;; *) _m=servers ;; esac
-      MIND_MODE=$_m MIND_ORIGIN="$1" awk -f "$here/mind-checkin-settings.awk" "$_f" 2>/dev/null | while IFS= read -r _s; do
+      MIND_PLUGIN_PREFIX=1 MIND_MODE=$_m MIND_ORIGIN="$1" awk -f "$here/mind-checkin-settings.awk" "$_f" 2>/dev/null | while IFS= read -r _s; do
         printf '%s\tplugin %s\n' "$(slug "plugin_${_p}_${_s}")" "$_p"
       done
     done
@@ -497,12 +511,13 @@ warn_no_servers() {
   printf 'Warning: no Claude Code MCP server for %s was found, so reports will not be linked yet.\n  Add one: claude mcp add --transport http <name> %s/mcp\n  then run: %s/bin/mind-checkin link\n' "$1" "$1" "$dir"
 }
 
-# Records NAMES (one per line) as belonging to origin $1, and takes them off every other origin.
+# Records NAMES (one per line) as belonging to origin $1, and takes them off every other origin. PP34: the plugin's own name
+# (the same for every Mind) stays on the other origins.
 add_servers() {
   _d=$(odir "$1")
   for _od in "$dir"/origins/*/; do
     [ -f "$_od/servers" ] && [ "${_od%/}" != "$_d" ] || continue
-    for _n in $2; do grep -vxF -- "$_n" "$_od/servers" > "$_od/servers.tmp.$$"; mv -f "$_od/servers.tmp.$$" "$_od/servers"; done
+    for _n in $2; do [ "$_n" != "$PLUGIN_SERVER" ] || continue; grep -vxF -- "$_n" "$_od/servers" > "$_od/servers.tmp.$$"; mv -f "$_od/servers.tmp.$$" "$_od/servers"; done
   done
   { rd "$_d/servers"; printf '%s\n' "$2"; } | sed '/^$/d' | sort -u > "$_d/servers.tmp.$$"
   mv -f "$_d/servers.tmp.$$" "$_d/servers"
@@ -911,11 +926,11 @@ machine_checks_early() {
   elif ! grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 3 -- repo-settings "this repository is not one of the Mind's"
   else
     _rs="$_top/.claude/settings.json"
-    if grep -q 'extraKnownMarketplaces' "$_rs" 2>/dev/null && grep -Eq '"autoUpdate" *: *true' "$_rs" 2>/dev/null && grep -Eq '"mind-plugin@[A-Za-z0-9._-]+" *: *true' "$_rs" 2>/dev/null; then
-      chk 3 ok repo-settings "$_rs lists a Mind marketplace with autoUpdate and enables the plugin"
+    if grep -q 'extraKnownMarketplaces' "$_rs" 2>/dev/null && grep -Eq '"autoUpdate" *: *true' "$_rs" 2>/dev/null && grep -Eq '"mind-plugin@[A-Za-z0-9._-]+" *: *true' "$_rs" 2>/dev/null && grep -q '"MIND_URL"' "$_rs" 2>/dev/null; then
+      chk 3 ok repo-settings "$_rs lists a Mind marketplace with autoUpdate, enables the plugin and sets env.MIND_URL"
     else
       plugin_mkt
-      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true) and enabledPlugins \"mind-plugin@${MKT:-mind}\": true to $_rs"
+      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$(head -n 1 "$TMP/origins" 2>/dev/null || :)\"} to $_rs"
     fi
   fi
   # 4: the installed scripts are the newest plugin's.
@@ -938,8 +953,10 @@ machine_checks_early() {
   # 5: no MCP server at the Mind's url outside the plugin (Claude Code keeps it and hides the plugin's, so tool names stay the old ones).
   _bad5=
   if [ -n "$PLUGIN_ACTIVE" ]; then
+    _sel5=$(selected_origin)
     while IFS= read -r _o; do
       [ -n "$_o" ] || continue
+      if [ -n "${MIND_URL:-}" ] && [ "$_o" != "$_sel5" ]; then continue; fi # PP29: only the Mind this session names
       detect_names "$_o" | awk -F'\t' '$2 !~ /^plugin / { print $1 }' > "$TMP/outside"
       while IFS= read -r _u; do [ -z "$_u" ] || _bad5="$_bad5 $_u"; done < "$TMP/outside"
     done < "$TMP/origins"
@@ -947,6 +964,19 @@ machine_checks_early() {
   if [ -z "$PLUGIN_ACTIVE" ]; then chk 5 -- mcp-server "no plugin is active, so there is no second server to hide it"
   elif [ -n "$_bad5" ]; then chk 5 '!!' mcp-server "an MCP server at the Mind's url outside the plugin hides the plugin's (${_bad5# }), so tools keep the old names" "claude mcp remove ${_bad5# }"
   else chk 5 ok mcp-server "no MCP server at the Mind's url outside the plugin"; fi
+}
+# 11 (PP29): this repo names a Mind. ok: MIND_URL is set and a plain origin (https://host[:port], http only to this machine, no path, no
+# trailing slash: Claude Code fills in ${MIND_URL}/mcp exactly as written). --: unset, and this repo is in no signed-in Mind's repo list.
+machine_check_mind_url() {
+  _fix11='add "env": {"MIND_URL": "<this Mind>"} to the repo'"'"'s .claude/settings.json (or to ~/.claude/settings.json as your own default); no trailing slash'
+  _top=$(git rev-parse --show-toplevel 2>/dev/null) || _top=
+  _slug=
+  [ -z "$_top" ] || _slug=$(git remote get-url origin 2>/dev/null | sed -n -E 's#^.*[:/]([^/:]+/[^/]+)$#\1#p' | sed 's#\.git$##' | tr 'A-Z' 'a-z')
+  if [ -z "${MIND_URL:-}" ]; then
+    if [ -n "$_slug" ] && grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 11 '!!' mind-url "MIND_URL is not set, so the plugin's MCP server cannot start in this repo" "$_fix11"
+    else chk 11 -- mind-url "MIND_URL is not set, and this repository is not one of the Mind's"; fi
+  elif [ "$(origin_of "$MIND_URL")" = "$MIND_URL" ] && origin_ok "$MIND_URL"; then chk 11 ok mind-url "this repo names its Mind: $MIND_URL"
+  else chk 11 '!!' mind-url "MIND_URL ($MIND_URL) is not a plain origin (no path, no trailing slash, https:// unless local)" "$_fix11"; fi
 }
 machine_check_path() {
   # 10: the mind-checkin first on PATH is the installed one (a repo checkout's would be an older or newer script than the hooks run).
@@ -1052,10 +1082,10 @@ update_fix() {
 plugin_current_check() {
   _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have _ < "$dir/bin/.plugin-gen" || :
   case $_have in ''|*[!0-9]*) chk 12 -- plugin-current "Mind plugin current: no plugin install here to compare"; return 0 ;; esac
-  # The plugin's own Mind (MIND_URL, else the plugin's default) decides when it is signed in and has told its gen: another Mind (a
+  # The plugin's own Mind (MIND_URL; PP29: no default origin) decides when it is signed in and has told its gen: another Mind (a
   # self-hosted one on a newer build) must not nag about a plugin it does not publish. Without it, the newest gen of the signed-in Minds.
   _mg=0
-  _po=$(origin_of "${MIND_URL:-https://mind.wideopen.dev}")
+  _po=; [ -z "${MIND_URL:-}" ] || _po=$(origin_of "$MIND_URL")
   if [ -n "$_po" ] && grep -qxF -- "$_po" "$TMP/origins" 2>/dev/null; then _mg=$(num "$(rd "$(odir "$_po")/gen")"); fi
   if [ "$_mg" -le 0 ]; then
     while IFS= read -r _o; do
@@ -1095,8 +1125,9 @@ cmd_doctor() {
   # 6-8: this session.
   session_checks ${brief:+brief}
   machine_check_path
-  if hello_on; then chk 11 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 11 ok hello "off: sessions send the folder name only (turn on: mind-checkin hello on)"; fi
+  machine_check_mind_url
   plugin_current_check ${brief:+brief}
+  if hello_on; then chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 13 ok hello "off: sessions send the folder name only (turn on: mind-checkin hello on)"; fi
   # the report
   if [ -n "$brief" ]; then awk -F"$TAB" '$2 == "!!"' "$TMP/checks" > "$TMP/shown"; else cp "$TMP/checks" "$TMP/shown"; fi
   if [ "$fmt" = json ]; then

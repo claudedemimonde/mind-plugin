@@ -308,8 +308,9 @@ if need_copy; then
       # Local, no network: puts the plugin's MCP server name (plugin_mind-plugin_mind) in origins/*/servers, or the hook would
       # drop every report as unlinked. Inside the lock, so a second shim never sees new files before the link is done. Not
       # signed in yet: it fails quietly, and `login` finds the name itself.
-      if [ -n "$copied" ]; then
-        MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" link --url "${MIND_URL:-https://mind.wideopen.dev}" </dev/null 3>&-
+      # PP28: the repo names its Mind (MIND_URL); with none set there is nothing to link.
+      if [ -n "$copied" ] && [ -n "${MIND_URL:-}" ]; then
+        MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" link --url "$MIND_URL" </dev/null 3>&-
       fi
       rmdir "$lock" 2>/dev/null
     fi

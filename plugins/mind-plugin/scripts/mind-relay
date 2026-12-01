@@ -320,11 +320,14 @@ origin_ok() {
 # with a check-in token only, removes it, and the relay then ends.
 find_origin() {
   OD=; ORIGIN=
+  # PP34: with MIND_URL set (the session's hook started this relay, so it is that session's), only that Mind's origin counts.
+  _want=; [ -z "${MIND_URL:-}" ] || _want=$(printf '%s' "$MIND_URL" | sed -n -E 's|^([Hh][Tt][Tt][Pp][Ss]?://[^/?#]+).*|\1|p' | tr 'A-Z' 'a-z')
   for _d in "$dir"/origins/*/; do
     [ -s "$_d/refresh" ] || continue
     [ "$(rd "$_d/scope" | head -n 1)" = "$SCOPE" ] || continue
     _o=$(rd "$_d/origin" | head -n 1)
     origin_ok "$_o" || continue
+    if [ -n "${MIND_URL:-}" ] && [ "$_o" != "$_want" ]; then continue; fi
     OD=${_d%/}; ORIGIN=$_o
     return 0
   done

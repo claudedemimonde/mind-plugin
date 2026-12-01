@@ -253,7 +253,8 @@ function print_servers(srv,   j, s, um) {
     s = CH[srv, j]
     if (KIND[s] != "o") continue
     um = member(s, "url")
-    if (um > 0 && KIND[CH[s, um]] == "s" && origin_of(V[CH[s, um]]) == want && KEY[srv, j] !~ /[\\]/) print KEY[srv, j]
+    # PP28: with MIND_PLUGIN_PREFIX set (a plugin's own config), a url that starts ${MIND_URL} counts as the origin asked for.
+    if (um > 0 && KIND[CH[s, um]] == "s" && (origin_of(V[CH[s, um]]) == want || (ENVIRON["MIND_PLUGIN_PREFIX"] != "" && index(V[CH[s, um]], "${MIND_URL}") == 1)) && KEY[srv, j] !~ /[\\]/) print KEY[srv, j]
   }
 }
 
