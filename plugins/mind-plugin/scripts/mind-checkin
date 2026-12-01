@@ -277,7 +277,8 @@ function pre(w,p,  i,c,f){f=1;while((i=index(w,p))>0){if(i==1){if(f)return 1}els
 # ---------------------------------------------------------------- send (the check-in itself)
 
 # Live bindings of a session, one "server<TAB>task" per line. A binding lasts 4 hours from its last
-# report or raise_decision; a later "D" line (report done, or a task that is gone) removes it.
+# report or raise_decision; a later "D" line (report done, or a task that is gone) removes it. A B line may carry a 5th field (NS2: w for a report,
+# r for a raise_decision); only the first four are read here, so an older or newer line keeps its binding.
 live_bindings() {
   [ -f "$dir/sessions/$1.bind" ] || return 0
   awk -F"$TAB" -v now="$(now)" '
@@ -1381,6 +1382,11 @@ cmd_status() {
       read -r rleft < "$dir/relays/$rk.left" 2>/dev/null || rleft=0
       case $rleft in ''|*[!0-9]*) rleft=0 ;; esac
       [ "$rleft" -eq 0 ] || printf '     %s followed task(s) are not watched: a session watches at most 10 follows next to its bound tasks. Unfollow some.\n' "$rleft"
+      # NS8: records the relay acked as not about its sessions (relays/KEY.dropped, epoch TAB id), so a wrong drop is visible.
+      rdrop=0
+      if [ -f "$dir/relays/$rk.dropped" ]; then rdrop=$(awk -F"$TAB" -v min="$(( $(now) - 86400 ))" '$1 + 0 >= min { n++ } END { print n + 0 }' "$dir/relays/$rk.dropped" 2>/dev/null) || rdrop=0; fi
+      case $rdrop in ''|*[!0-9]*) rdrop=0 ;; esac
+      [ "$rdrop" -eq 0 ] || printf '     dropped %s lines not about this session (last 24 h)\n' "$rdrop"
     fi
   done
   return 0

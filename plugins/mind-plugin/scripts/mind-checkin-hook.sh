@@ -457,7 +457,26 @@ case $tool in
     flag=B
     if [ "$kind" = report ] && printf '%s' "$args" | grep -Eq '"status" *: *"done"'; then flag=D; fi
     mkdir -p "$dir/sessions" || exit 0
-    printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$server" "$task" "$flag" >> "$dir/sessions/$sid.bind"
+    # NS2: an optional 5th field says why the binding was written: `w` for a report (the session works the task), `r` for a raise_decision
+    # (it only asked). The 4th field stays B, so a parser that reads four fields still keeps the binding. A D line carries no 5th field.
+    if [ "$flag" = B ]; then
+      if [ "$kind" = raise_decision ]; then why=r; else why=w; fi
+      printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s)" "$server" "$task" "$flag" "$why" >> "$dir/sessions/$sid.bind"
+    else
+      printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$server" "$task" "$flag" >> "$dir/sessions/$sid.bind"
+    fi
+    # NS4: the decision this session raised, apart from .own (which mixes report ids and is cut by count): `epoch TAB id`, 7 days, at most 1000 lines.
+    if [ "$kind" = raise_decision ] && [ -n "$own" ]; then
+      dnow=$(date +%s)
+      printf '%s\t%s\n' "$dnow" "$own" >> "$dir/sessions/$sid.dec"
+      # Rewritten only when there is something to cut (a first line past 7 days, or over 1000 lines): a rewrite on every raise could lose the id
+      # that a parallel raise's hook appends between this read and the mv.
+      dfirst=; read -r dfirst _ < "$dir/sessions/$sid.dec" || dfirst=
+      case $dfirst in ''|*[!0-9]*) dfirst=0 ;; esac
+      if [ "$dfirst" -lt $((dnow - 604800)) ] || [ "$(wc -l < "$dir/sessions/$sid.dec")" -gt 1000 ]; then
+        awk -F'\t' -v min="$((dnow - 604800))" '$1 + 0 >= min' "$dir/sessions/$sid.dec" | tail -n 1000 > "$dir/sessions/$sid.dec.tmp.$$" && mv -f "$dir/sessions/$sid.dec.tmp.$$" "$dir/sessions/$sid.dec"
+      fi
+    fi
     if [ -n "$own" ]; then
       printf '%s\n' "$own" >> "$dir/sessions/$sid.own"
       if [ "$(wc -l < "$dir/sessions/$sid.own")" -gt 260 ]; then
