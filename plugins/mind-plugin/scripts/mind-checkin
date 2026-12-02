@@ -1877,7 +1877,7 @@ HOOK_FRESH=600
 # scripts/pm-plugin-sync, so any sync of this change is at or above it.
 TICKS_GEN=1796142000
 cmd_watch() {
-  [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin]"
+  [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin] (a regular wake: mind-checkin watch time every:30m --until 1d)"
   kind=$1; target=$2; shift 2
   until=; note=; task=; wmind=
   while [ $# -gt 0 ]; do
@@ -1924,7 +1924,7 @@ cmd_watch() {
   sock_key || :
   # At most 20 open watch ids a session: refuse the 21st rather than drop the oldest.
   if { [ -n "$wsid" ] || [ -n "$HK" ]; } && [ "$(open_watch_ids "$wsid" "$HK" | grep -c .)" -ge 20 ]; then
-    die "this session already holds 20 open watches. Remove one with: mind-checkin unwatch <id>"
+    die "this session already holds 20 open watches. Remove one with: mind-checkin unwatch <id>. For a regular wake use one repeating watch: mind-checkin watch time every:30m --until 1d"
   fi
   # BT53: a relay older than the repeating watch would never wake on a tick (it would be woken in a loop or not at all): refuse before anything is set.
   # No relay yet (the first watch of a session with no binding starts one from the installed scripts, which are this version) is let through.
@@ -1984,6 +1984,8 @@ cmd_watch() {
     return 0
   fi
   printf 'watch %s: %s\n' "$wid" "${wstate:-open}"
+  # BT53 teaching: the server's nudge (a person holding 2 or more open one-shot time watches), printed as sent.
+  _nudge=$(jstr nudge | tr -d '\000-\037\177'); [ -z "$_nudge" ] || printf '%s\n' "$_nudge"
   [ -n "$(jstr taskId)" ] || printf 'no task: if this wake is lost, the Mind can only show it on Build.\n'
   _wait="$dir/bin/mind-checkin wait $wid"
   [ -z "$repeat" ] || _wait="$_wait --after 0"
