@@ -1809,15 +1809,27 @@ install_launcher() { # $1 = --url's value, if any
 
 # The wire shape of the watch routes is in hreq's callers below (cmd_watch, cmd_unwatch, cmd_watches, cmd_wait) and in fired_text: nowhere else.
 # hreq METHOD URL [DATA] [MAXTIME]: sets CODE; the body is in $TMP/body. Needs TOKEN. Headers and body go to curl through stdin, never argv.
+# A GET is retried up to 3 times (waits 1, 3, 6 s; MIND_CHECKIN_RETRY_DELAYS overrides, for tests) on HTTP 502/503/504 and on a curl
+# DNS, connect or reset failure (6, 7, 56): a Mind deploy restarts the app for a few seconds. Other verbs are never retried (no idempotency key).
+# A 503 whose body carries a JSON "code" is the Mind's own answer (FILL_OFF, TESTS_OFF) and is final; SERVICE_UNAVAILABLE (db hiccup) or a bare proxy 503 is retried.
+# HREQ_NO_RETRY=1 (set by cmd_wait, whose own loop backs off and keeps --max) turns this off.
 hreq() {
   init_tmp
-  : > "$TMP/body"
-  CODE=$({
-    printf 'url = "%s"\nheader = "Accept: application/json"\nheader = "Authorization: Bearer %s"\n' "$2" "$TOKEN"
-    if [ "$1" != GET ]; then printf 'request = "%s"\n' "$1"; fi
-    if [ -n "${3:-}" ]; then printf 'header = "Content-Type: application/json"\ndata = "%s"\n' "$3"; fi
-  } | curl -sS -m "${4:-10}" -K - -o "$TMP/body" -w '%{http_code}' 2>/dev/null) || CODE=000
-  [ -n "$CODE" ] || CODE=000
+  _try=0
+  while :; do
+    : > "$TMP/body"
+    _rc=0
+    CODE=$({
+      printf 'url = "%s"\nheader = "Accept: application/json"\nheader = "Authorization: Bearer %s"\n' "$2" "$TOKEN"
+      if [ "$1" != GET ]; then printf 'request = "%s"\n' "$1"; fi
+      if [ -n "${3:-}" ]; then printf 'header = "Content-Type: application/json"\ndata = "%s"\n' "$3"; fi
+    } | curl -sS -m "${4:-10}" -K - -o "$TMP/body" -w '%{http_code}' 2>/dev/null) || _rc=$?
+    [ -n "$CODE" ] || CODE=000
+    [ "$1" = GET ] && [ "$_try" -lt 3 ] && [ -z "${HREQ_NO_RETRY:-}" ] || break
+    case $CODE in 502|504) ;; 503) if grep -q '"code" *: *"' "$TMP/body" 2>/dev/null && ! grep -q '"code" *: *"SERVICE_UNAVAILABLE"' "$TMP/body"; then break; fi ;; 000) case $_rc in 6|7|56) ;; *) break ;; esac ;; *) break ;; esac
+    _try=$((_try + 1))
+    sleep "$(printf '%s' "${MIND_CHECKIN_RETRY_DELAYS:-1 3 6}" | awk -v n="$_try" '{ print ($n == "" ? 6 : $n) }')"
+  done
 }
 # The quoted firedText of the reply in $TMP/body, controls dropped. The server's firedText is ALREADY quoted (B10: `"text with \" and \\"`); on the wire that string is JSON-escaped once more. Undo that one
 # JSON level (only \\ and \" can occur: the server drops controls), so the session sees the server's quoted text exactly, never quoted twice.
@@ -2120,6 +2132,8 @@ cmd_wait() {
   if [ -n "$max" ]; then _s=$(dur_secs "$max") || die "--max is a time like 2h, 30m, 90s"; deadline=$(( $(now) + _s )); fi
   command -v curl >/dev/null 2>&1 || die "curl is needed and was not found"
   watch_origin "$wmind"
+  # The loop below already retries every failure with a backoff and stops at --max: hreq's own GET retries would only stretch past it.
+  HREQ_NO_RETRY=1
   bo=0
   _bmin=$(num "${MIND_CHECKIN_WAIT_BACKOFF:-}"); [ "$_bmin" -ge 1 ] || _bmin=5
   while :; do
