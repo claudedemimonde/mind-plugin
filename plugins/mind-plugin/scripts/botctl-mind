@@ -92,7 +92,7 @@ mind_push_touched() {
     | ($ids | split(" ") | map(select(length > 0)) | unique)
     | map(. as $i | ($reg[] | select(.id == $i)) as $e
         | {id: $i, status: ($e.status // "active"), expires: ($e.expires // ""), rotated: ($e.rotated // ""),
-           historyAppend: [$h[] | select(.id == $i) | .h | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2} (rotated|setup finished|rotation rolled back|flagged|resolved)$"))]})' 2>/dev/null) || return 0
+           historyAppend: [$h[] | select(.id == $i) | .h | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2} (rotated|setup finished|rotation rolled back|flagged|resolved|finished passkey-only)$"))]})' 2>/dev/null) || return 0
   [ -n "$state" ] || return 0
   mind_post "$(jq -nc --arg src "$(mind_source)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson st "$state" '{source:$src, checkedAt:$at, results:[], state:$st}')" || true
 }

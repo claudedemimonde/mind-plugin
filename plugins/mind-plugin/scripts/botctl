@@ -9,8 +9,9 @@
 #   botctl list                 table of every bot (registry only, no 1Password)
 #   botctl add ID --platform P --kind K --purpose T [--secret REF] [--used-by a,b] [--rotate R] [--rotate-url U]
 #                 [--probe NAME [--probe-arg k=v]...] [--old-dies] [--expires D]
-#   botctl new PLATFORM ID --purpose T --email-base user@domain [--machine M]   item before account
-#   botctl finish ID            check the account is fully set up (2-step code + recovery codes), then mark it active
+#   botctl new PLATFORM ID --purpose T --email-base user@domain [--login NAME] [--machine M]   item before account
+#   botctl finish ID [--passkey-only]   check the account is fully set up (2-step code + recovery codes), then mark it active;
+#                 --passkey-only: the person confirms a passkey in the item and a verified email instead
 #   botctl check [--notify] [--json]   status, expiry, item, probe; writes last-check.json; exit 1 on any fail
 #   botctl sync ID|--all        push each secret to where it is used (gh secrets); never on a command line
 #   botctl rotate ID [--resume] guided key rotation: new key checked before anything is synced
@@ -204,13 +205,15 @@ cmd_add() {
     fi
   fi
 }
+# The item's website: 1Password offers "update existing item" when a passkey is saved there.
+site_url() { case $1 in roblox) echo https://www.roblox.com/ ;; github) echo https://github.com/ ;; *) echo '' ;; esac; }
 signup_url() { case $1 in github) echo https://github.com/signup ;; roblox) echo https://www.roblox.com/ ;; *) echo '' ;; esac; }
 cmd_new() {
-  [ $# -ge 2 ] || die "usage: botctl new PLATFORM ID --purpose T --email-base user@domain [--machine M]"
-  local plat=$1 id=$2 purpose='' base='' machine=''; shift 2
+  [ $# -ge 2 ] || die "usage: botctl new PLATFORM ID --purpose T --email-base user@domain [--login NAME] [--machine M]"
+  local plat=$1 id=$2 purpose='' base='' machine='' login=''; shift 2
   while [ $# -gt 0 ]; do
     [ $# -ge 2 ] || die "$1 needs a value"
-    case $1 in --purpose) purpose=$2 ;; --email-base) base=$2 ;; --machine) machine=$2 ;; *) die "unknown option $1" ;; esac; shift 2
+    case $1 in --purpose) purpose=$2 ;; --email-base) base=$2 ;; --machine) machine=$2 ;; --login) login=$2 ;; *) die "unknown option $1" ;; esac; shift 2
   done
   valid_id "$id" || die "bad id: need $ID_RE"
   [ -n "$purpose" ] || die "--purpose is needed"
@@ -218,32 +221,40 @@ cmd_new() {
   registry_load; need op
   ! registry_has "$id" || die "the registry already has $id: refusing"
   item_json "$ACCT_VAULT" "$id" >/dev/null && die "1Password item $id already exists in $ACCT_VAULT: refusing"
-  local email="${base%@*}+$id@${base#*@}"
+  [ -z "$login" ] || [[ $login =~ ^[A-Za-z0-9._-]{3,32}$ ]] || die "--login must be 3-32 letters, digits, . _ -"
+  local email="${base%@*}+$id@${base#*@}" user url; user=${login:-$email}; url=$(site_url "$plat")
   op item create --vault "$ACCT_VAULT" --category Login --title "$id" --generate-password='letters,digits,symbols,32' \
-    "username=$email" "recovery codes[concealed]=" >/dev/null
+    ${url:+--url "$url"} "username=$user" ${login:+"email[text]=$email"} "recovery codes[concealed]=" >/dev/null
   registry_append "$(jq -n --arg id "$id" --arg p "$plat" --arg pu "$purpose" --arg s "op://$ACCT_VAULT/$id/password" --arg m "$machine" \
-    --arg u "$email" --arg d "$(today)" \
+    --arg u "$user" --arg d "$(today)" \
     '{id:$id,platform:$p,kind:"account",purpose:$pu,secret:$s,used_by:[],rotate:"none",username:$u,created:$d,status:"pending-setup",expires:"",history:[$d+" created"]}
      + (if $m!="" then {machine:$m} else {} end)')"
-  echo "created 1Password item $id in $ACCT_VAULT (username $email, generated password)"
+  echo "created 1Password item $id in $ACCT_VAULT (username $user, generated password)"
   local u; u=$(signup_url "$plat"); [ -z "$u" ] || echo "Sign-up page: $u"
   echo "Next:"
   echo "  1. Sign up with the username and password from the 1Password item (copy them from the app)."
   echo "  2. Turn on 2-step sign-in with an authenticator app. Save its secret in the item's one-time password field (in the 1Password app)."
   echo "  3. Save the recovery codes in the item's \"recovery codes\" field."
-  echo "  4. Run: botctl finish $id"
+  echo "  4. Run: botctl finish $id   (a passkey-only account: botctl finish $id --passkey-only)"
 }
 cmd_finish() {
-  [ $# -eq 1 ] || die "usage: botctl finish ID"
+  [ $# -ge 1 ] && [ $# -le 2 ] || die "usage: botctl finish ID [--passkey-only]"
+  local pk=0; [ $# -lt 2 ] || { [ "$2" = --passkey-only ] || die "unknown option $2"; pk=1; }
   valid_id "$1" || die "bad id"; registry_load; need op
   local e ref ij otp rc missing=0; e=$(registry_get "$1"); ref=$(ef "$e" secret)
   [ "$(ef "$e" kind)" = account ] || die "$1 is not an account"
   ij=$(item_json "$(ref_vault "$ref")" "$(ref_item "$ref")") || die "no 1Password item for $1"
+  if [ "$pk" = 1 ]; then # op cannot see passkey fields, so the person confirms
+    echo "A passkey is the only sign-in, so botctl cannot check it (op cannot see passkeys)."
+    ask "Does 1Password item $(ref_item "$ref") hold the passkey, and is the account email verified? [y/N] "
+    [[ $REPLY =~ ^[Yy] ]] || { echo "stopped, nothing changed"; exit 1; }
+    set_state "$1" status active; hist_add "$1" "finished passkey-only"; echo "$1 is active (passkey-only)"; return 0
+  fi
   otp=$(printf '%s' "$ij" | jq -r '[.fields[]?|select(.type=="OTP")|.value][0] // empty')
   rc=$(jf "$ij" "recovery codes")
   [ -n "$otp" ] || { echo "missing: one-time password (2-step code) field has no value"; missing=1; }
   [ -n "$rc" ] || { echo "missing: \"recovery codes\" field is empty"; missing=1; }
-  [ "$missing" = 0 ] || exit 1
+  [ "$missing" = 0 ] || { echo "(a passkey-only account: botctl finish $1 --passkey-only)"; exit 1; }
   set_state "$1" status active; hist_add "$1" "setup finished"
   echo "$1 is active"
 }
