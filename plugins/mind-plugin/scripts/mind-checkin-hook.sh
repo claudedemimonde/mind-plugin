@@ -206,9 +206,18 @@ ask_check() {
   [ -f "$1" ] || return 1
   _in=$(printf '%s' "$input" | head -c 262144)
   case $(printf '%s' "$_in" | grep -Ec '"stop_hook_active" *: *true|"agent_id" *: *"') in 0) ;; *) return 1 ;; esac
-  # The message: a JSON string, cut at its closing quote and unescaped; fenced code, quoted lines and inline code are dropped; then the
-  # last paragraph is asked "does a sentence end in ?" and the whole text "does it hold one of the phrases".
+  # The message: a JSON string, cut at its closing quote and unescaped; fenced code, quoted lines, inline code and text inside double quotes
+  # ("..." or curly, one line) are dropped; then only the last paragraph is asked "does a sentence end in ?" and "does it hold one of the phrases".
   _ask=$(printf '%s' "$_in" | awk '
+    function dropq(s, o, c,   out, a, b, r) {
+      out = ""
+      while ((a = index(s, o)) > 0) {
+        r = substr(s, a + length(o)); b = index(r, c)
+        if (b == 0) break
+        out = out substr(s, 1, a - 1); s = substr(r, b + length(c))
+      }
+      return out s
+    }
     BEGIN { RS = "\001" }
     NR == 1 {
       k = index($0, "\"last_assistant_message\"")
@@ -235,13 +244,14 @@ ask_check() {
         if (fence) continue
         if (line ~ /^[ \t]*>/) continue
         gsub(/`[^`]*`/, "", line)
+        line = dropq(dropq(line, "\"", "\""), "\342\200\234", "\342\200\235")
         kept = kept line "\n"
         if (line ~ /^[ \t]*$/) { if (para != "") last = para; para = "" } else para = para " " line
       }
       if (para != "") last = para
-      ph = "(^|[^a-z])(needs you|waiting for you|can you|could you|should i|do you want|your call|let me know)([^a-z]|$)"
+      ph = "(^|[^a-z])(needs you|waiting for you|should i|do you want|your call)([^a-z]|$)"
       qm = "\\?([] \t)\"\047*_]|$)"
-      if (tolower(last) ~ qm || tolower(kept) ~ ph) print "ask"
+      if (tolower(last) ~ qm || tolower(last) ~ ph) print "ask"
       exit 0
     }' 2>/dev/null)
   [ "$_ask" = ask ] || return 1
