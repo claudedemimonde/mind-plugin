@@ -17,6 +17,7 @@
 #   mind-checkin stop-old-relays             stop relays started before PP20 b (no relays/KEY.gen file): they never reload themselves
 #   mind-checkin send SESSION                run by mind-checkin-hook.sh, detached
 #   mind-checkin hello-send SESSION          BS2/BS3: run by the hook, detached: the session says hello to the Minds that know its repo
+#   mind-checkin self-update                 PU7: run by the hook, detached, at most once a minute: install a newer plugin copy's scripts, no restart
 #   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
 #   mind-checkin watch time every:30m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
@@ -174,7 +175,9 @@ access_token() {
   _refresh=$(rd "$_d/refresh")
   tokok "$_refresh" || { lock_release; return 1; }
   init_tmp
-  req "$1/auth/oauth/token" "grant_type=refresh_token&refresh_token=$_refresh" "" "" "$(setup_header)"
+  [ -n "${SETUP_CUR+x}" ] || SETUP_CUR=$(setup_header) # PU7: computed once per run; setup_pending reuses it
+  _shdr=$SETUP_CUR
+  req "$1/auth/oauth/token" "grant_type=refresh_token&refresh_token=$_refresh" "" "" "$_shdr"
   if [ "$CODE" = 400 ] && [ "$(jstr error)" = invalid_grant ]; then
     wr "$_d/backoff_until" $(( $(now) + 600 )) # keep the files: the person may just need to log in again
     lock_release
@@ -190,6 +193,7 @@ access_token() {
   wr "$_d/access" "$_access"
   wr "$_d/access_exp" $(( $(now) + $(num "$(jnum expires_in)") ))
   wr "$_d/backoff_until" 0
+  [ -z "$_shdr" ] || [ -n "$TSUB" ] || wr "$(odir "$1")/setup-sent" "$_shdr" # PU7: the token route stored these bits
   save_repos "$_d"
   save_gen "$(odir "$1")" # per origin, also for a launcher refresh (TSUB): check 12 reads origins/<o>/gen
   lock_release
@@ -290,6 +294,15 @@ live_bindings() {
     END { for (i = 1; i <= n; i++) if (order[i] in live) { print order[i]; delete live[order[i]] } }' "$dir/sessions/$1.bind"
 }
 
+# PU7: the setup bits are resent when they change. setup_pending ORIGIN sets SETUP_HDR to the header to send to ORIGIN: the current
+# bits (computed once per run) when they differ from origins/<o>/setup-sent, else empty. setup_mark ORIGIN, after the request, keeps what a 2xx took.
+setup_pending() {
+  [ -n "${SETUP_CUR+x}" ] || SETUP_CUR=$(setup_header)
+  SETUP_HDR=$SETUP_CUR
+  [ -z "$SETUP_HDR" ] || [ "$(rd "$(odir "$1")/setup-sent" | head -n 1)" != "$SETUP_HDR" ] || SETUP_HDR=
+}
+setup_mark() { case $CODE in 2??) wr "$(odir "$1")/setup-sent" "$SETUP_HDR" ;; esac; }
+
 cmd_send() {
   sid=$(sanitize "${1:-}")
   [ -n "$sid" ] || return 0
@@ -302,7 +315,9 @@ cmd_send() {
     origin_for_server "$server" || continue
     access_token "$ORIGIN" || continue
     sent=$((sent + 1))
-    req "$ORIGIN/api/v1/tasks/$task/checkin" "{\\\"sessionId\\\":\\\"$sid\\\"}" "$TOKEN" application/json
+    setup_pending "$ORIGIN"
+    req "$ORIGIN/api/v1/tasks/$task/checkin" "{\\\"sessionId\\\":\\\"$sid\\\"}" "$TOKEN" application/json "$SETUP_HDR"
+    [ -z "$SETUP_HDR" ] || setup_mark "$ORIGIN"
     # The receipt, per origin: newest 2xx, and separately the newest other answer (no task ids, no tokens).
     case $CODE in
       2??) wr "$(odir "$ORIGIN")/last_ok" "$(now)" ;;
@@ -424,7 +439,9 @@ $(live_bindings "$sid")
 HELLO_EOF
     # Built in a variable first: macOS's bash 3.2 mis-parses escaped quotes inside "$(cmd "...")".
     _body="{\"step\":1,\"sessionId\":\"$sid\",\"socketKey\":$socketkey,\"repo\":$repo,\"branch\":$branch$machine,\"boundTaskIds\":[$_ids]}"
-    req "$_o/api/v1/sessions/hello" "$(cq "$_body")" "$TOKEN" application/json
+    setup_pending "$_o"
+    req "$_o/api/v1/sessions/hello" "$(cq "$_body")" "$TOKEN" application/json "$SETUP_HDR"
+    [ -z "$SETUP_HDR" ] || setup_mark "$_o"
     case $CODE in
       401) if lock_take "$dir/checkin.lock"; then wr "$(odir "$_o")/access_exp" 0; lock_release; fi; continue ;;
       200) grep -Eq '"known" *: *true' "$TMP/body" || continue ;;
@@ -457,6 +474,40 @@ cmd_hello() {
     '') if hello_on; then printf 'session hello: on\n'; else printf 'session hello: off\n'; fi ;;
     *) die "usage: mind-checkin hello on | off" ;;
   esac
+}
+
+# PU7: mind-checkin self-update: run by the hook, detached, at most once a minute machine-wide (the hook keeps the stamp). If a plugin copy
+# Claude Code lists is newer than the install in bin/ and its five files match the cksum in its .files-gen (the order pm-plugin-sync writes), it runs that
+# copy's own shim in post mode, so the shim's lock, temp-then-move and newer-only rules apply. Never downgrades. Then, once per installed gen, it
+# forces one token refresh (access_exp 0 under the lock) so a Mind that only reads the setup bits at a refresh learns them, and it clears the
+# per-origin "bits sent" notes. Never prints.
+cmd_self_update() {
+  init_tmp
+  _gen_of() { _gl=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _gl _ < "$dir/bin/.plugin-gen" || :; case $_gl in ''|*[!0-9]*) _gl=; esac; printf '%s' "$_gl"; }
+  _before=$(_gen_of)
+  # No numeric gen in bin/.plugin-gen (a connect-line install, a checkout, no record): nothing to compare, so nothing is installed here. An enabled
+  # plugin's own shim replaces such an install at its next tool call; a disabled or other-profile copy (listed in installed_plugins.json too) never does.
+  plugin_newest
+  if [ -n "$_before" ] && [ -n "$NEW_PATH" ] && [ -f "$NEW_PATH/scripts/mind-plugin-hook.sh" ] && [ "$NEW_GEN" -gt "$_before" ]; then
+    _sum=$(cd "$NEW_PATH/scripts" 2>/dev/null && cat mind-checkin mind-checkin-hook.sh mind-checkin-settings.awk mind-relay mind-launcher 2>/dev/null | cksum) || _sum=
+    if [ -n "$_sum" ] && [ "${NEW_LINE#* }" = "$_sum" ]; then
+      CLAUDE_PLUGIN_ROOT=$NEW_PATH MIND_SELF_UPDATE=1 sh "$NEW_PATH/scripts/mind-plugin-hook.sh" post </dev/null >/dev/null 2>&1 3>&- || :
+    fi
+  fi
+  _after=$(_gen_of)
+  [ -n "$_after" ] || return 0
+  [ "$(rd "$dir/gen-refreshed" | head -n 1)" != "$_after" ] || return 0
+  lock_take "$dir/checkin.lock" || return 0
+  # Looked at again under the lock: a second self-update that raced this one must not force a second refresh.
+  if [ "$(rd "$dir/gen-refreshed" | head -n 1)" = "$_after" ]; then lock_release; return 0; fi
+  for _od in "$dir"/origins/*/; do
+    [ -s "$_od/refresh" ] || continue
+    rm -f "$_od/setup-sent"
+    wr "$_od/access_exp" 0
+  done
+  wr "$dir/gen-refreshed" "$_after"
+  lock_release
+  return 0
 }
 
 # ---------------------------------------------------------------- login / logout / status
@@ -1054,23 +1105,12 @@ machine_checks_early() {
       chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$_fo\"} to $_rs"
     fi
   fi
-  # 4: the installed scripts are the newest plugin's.
-  _newest=; _ng=-1
-  for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
-    [ -n "$_c" ] && [ -f "$_c/plugins/installed_plugins.json" ] || continue
-    MIND_MODE=plugins awk -f "$here/mind-checkin-settings.awk" "$_c/plugins/installed_plugins.json" 2>/dev/null
-  done | sort -u > "$TMP/pgens"
-  while IFS=$TAB read -r _p _path; do
-    [ "$_p" = mind-plugin ] || continue
-    _l=; [ ! -f "$_path/scripts/.files-gen" ] || read -r _l < "$_path/scripts/.files-gen" || :
-    _g=${_l%% *}
-    case $_g in ''|*[!0-9]*) continue ;; esac
-    if [ "$_g" -gt "$_ng" ]; then _ng=$_g; _newest=$_l; fi
-  done < "$TMP/pgens"
-  _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have < "$dir/bin/.plugin-gen" || :
-  if [ -z "$_newest" ]; then chk 4 -- install-gen "no plugin is installed, so there is no newer copy to compare"
-  elif [ "$_have" = "$_newest" ]; then chk 4 ok install-gen "the scripts in $dir/bin are the newest plugin's (gen $_ng)"
-  else chk 4 '!!' install-gen "the scripts in $dir/bin are not the newest plugin's (installed: ${_have:-none}; plugin: $_newest)" "$(update_fix "Restart Claude Code (it installs plugin updates when it starts, and the plugin's hook copies its files on the first tool call)")"; fi
+  # 4: the installed scripts are at least as new as the newest plugin's (PU7: a gen compare; an older sibling copy never fails it).
+  plugin_newest
+  _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have _ < "$dir/bin/.plugin-gen" || :
+  if [ -z "$NEW_LINE" ]; then chk 4 -- install-gen "no plugin is installed, so there is no newer copy to compare"
+  elif case $_have in ''|*[!0-9]*) false ;; *) [ "$_have" -ge "$NEW_GEN" ] ;; esac; then chk 4 ok install-gen "the scripts in $dir/bin are as new as the newest plugin's (gen $NEW_GEN)"
+  else chk 4 '!!' install-gen "the scripts in $dir/bin are older than the newest plugin's (installed: ${_have:-none}; plugin: $NEW_LINE)" "$(update_fix "This updates itself at the next tool call of any session")"; fi
   # 5: no MCP server at the Mind's url outside the plugin (Claude Code keeps it and hides the plugin's, so tool names stay the old ones).
   _bad5=
   if [ -n "$PLUGIN_ACTIVE" ]; then
@@ -1186,6 +1226,25 @@ plugin_mkt() {
   return 0
 }
 # Lines inside a fix are separated by US (\037): the checks file is one line per check. The reports turn it into line breaks.
+# PU7: the newest mind-plugin copy Claude Code lists, from both config dirs' installed_plugins.json (the awk `plugins` mode). Sets NEW_LINE (its
+# scripts/.files-gen line), NEW_GEN (digits, or -1 when none) and NEW_PATH. Used by check 4 and by self-update. A path that is missing or has no gen is skipped.
+plugin_newest() {
+  init_tmp
+  NEW_LINE=; NEW_GEN=-1; NEW_PATH=
+  for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+    [ -n "$_c" ] && [ -f "$_c/plugins/installed_plugins.json" ] || continue
+    MIND_MODE=plugins awk -f "$here/mind-checkin-settings.awk" "$_c/plugins/installed_plugins.json" 2>/dev/null
+  done | sort -u > "$TMP/pgens"
+  while IFS=$TAB read -r _p _path; do
+    [ "$_p" = mind-plugin ] || continue
+    _l=; [ ! -f "$_path/scripts/.files-gen" ] || read -r _l < "$_path/scripts/.files-gen" || :
+    _g=${_l%% *}
+    case $_g in ''|*[!0-9]*) continue ;; esac
+    if [ "$_g" -gt "$NEW_GEN" ]; then NEW_GEN=$_g; NEW_LINE=$_l; NEW_PATH=$_path; fi
+  done < "$TMP/pgens"
+  return 0
+}
+
 US=$(printf '\037')
 BOTH_FIX="keep one: claude plugin uninstall <the one you do not want>"
 # No copy installed: the public marketplace (claudedemimonde/project-mind is private, so most people cannot add it).
@@ -1196,8 +1255,8 @@ update_fix() {
   _nu=0; for _k in $PLUGIN_ACTIVE; do _nu=$((_nu + 1)); done
   if [ "$_nu" -gt 1 ]; then printf '%s' "$BOTH_FIX"
   elif [ -z "$MKT" ] && [ "$_nu" = 0 ] && [ -z "$PLUGIN_OFF" ]; then printf '%s. If that does not help, install the plugin:%s%s' "$1" "$US" "$INSTALL_FIX"
-  elif [ -z "$MKT" ]; then printf '%s. If that does not help, run claude plugin list and update the marketplace your mind-plugin comes from' "$1"
-  else printf '%s. If that does not help, run:%sclaude plugin marketplace update %s%sclaude plugin update mind-plugin@%s' "$1" "$US" "$MKT" "$US" "$MKT"; fi
+  elif [ -z "$MKT" ]; then printf '%s. To hurry it, run claude plugin list and update the marketplace your mind-plugin comes from' "$1"
+  else printf '%s. To hurry it, run:%sclaude plugin marketplace update %s%sclaude plugin update mind-plugin@%s' "$1" "$US" "$MKT" "$US" "$MKT"; fi
 }
 
 # PU2: check 12, the Mind scripts here are as new as the Mind's. The Mind's gen came with the last token reply (save_gen); a Mind whose gen is
@@ -1231,7 +1290,7 @@ plugin_current_check() {
     fi
   fi
   plugin_scan
-  chk 12 '!!' plugin-current "The Mind scripts on this computer are older than the Mind's" "$(update_fix "Restart Claude Code (it installs plugin updates when it starts)")"
+  chk 12 '!!' plugin-current "The Mind scripts on this computer are older than the Mind's" "$(update_fix "This updates itself at the next tool call of any session")"
 }
 
 # PP19: `doctor` runs the checks and says ok / !! (with the fix) / -- for each. It makes no Claude Code child process and no network call
@@ -2120,6 +2179,7 @@ cmd=${1:-}
 case $cmd in
   send) cmd_send "$@"; exit 0 ;;
   hello-send) cmd_hello_send "$@"; exit 0 ;;
+  self-update) cmd_self_update; exit 0 ;;
   hello) cmd_hello "$@" ;;
   token) cmd_token "$@"; exit $? ;;
   login) cmd_login "$@" ;;

@@ -259,6 +259,30 @@ ask_check() {
   return 0
 }
 
+# PU7: `mind-checkin self-update`, detached, at most once a minute machine-wide, so a newer plugin copy's scripts are installed at the next tool call
+# (or turn end) of any session, with no restart. The hot path forks nothing: stamps/self-update-due carries a time a minute after the last start, and
+# `true >` gives self-update-now the time of this call (the same trick as the hello stamp). MIND_SELF_UPDATE is set by self-update itself (the shim
+# it runs starts this hook once), so that run never starts another.
+selfupdate_note() {
+  [ -z "${MIND_SELF_UPDATE:-}" ] || return 0
+  _us="$dir/stamps/self-update"
+  if [ -f "$_us-due" ] && true > "$_us-now" && [ "$_us-due" -nt "$_us-now" ]; then return 0; fi
+  _ul=0
+  [ -f "$_us" ] && read -r _ul < "$_us"
+  case $_ul in ''|*[!0-9]*) _ul=0 ;; esac
+  _un=$(date +%s) || return 0
+  [ $((_un - _ul)) -ge 60 ] || return 0
+  mkdir -p "$dir/stamps" || return 0
+  printf '%s\n' "$_un" > "$_us"
+  _ud=$(date -r "$((_un + 60))" +%Y%m%d%H%M.%S 2>/dev/null || date -d "@$((_un + 60))" +%Y%m%d%H%M.%S 2>/dev/null) && [ -n "$_ud" ] && touch -t "$_ud" "$_us-due" 2>/dev/null
+  if [ "${MIND_CHECKIN_FOREGROUND:-}" = 1 ]; then
+    sh "$here/mind-checkin" self-update </dev/null
+  else
+    ( sh "$here/mind-checkin" self-update </dev/null >/dev/null 2>&1 3>&- & )
+  fi
+  return 0
+}
+
 # The Stop hook (`sh mind-checkin-hook.sh stop`, run when a turn ends): a session that ended its turn to wait would otherwise lose its
 # relay for good, because only a later tool call restarts it. Cheap: no network unless the relay is started; prints nothing.
 if [ "$mode" = watch ]; then
@@ -266,6 +290,7 @@ if [ "$mode" = watch ]; then
   exit 0
 fi
 if [ "$mode" = stop ]; then
+  selfupdate_note
   # IG11: a block is printed on fd 3 and ends this hook: the relay is proven and restarted by the next Stop.
   ask_check "$sid" && exit 0
   relay_prove "$sid"
@@ -316,6 +341,7 @@ hello_unesc() {
     print o r; exit }'
 }
 hello_note
+selfupdate_note
 
 # IG11 - the ask check's proof that the session posted: `sessions/<id>.asked-at` (epoch) when this tool call put something to the Mind - a Mind tool
 # (raise_decision, wait_for_decisions, watch, request_work, request_test_run, request_experiment) whose reply is not an error, a Bash
