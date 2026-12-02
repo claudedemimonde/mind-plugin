@@ -1,0 +1,111 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# botctl-mind - the Mind side of botctl (DESIGN.md "Bot identities" BI15-BI18). Sourced by botctl; Bash 3.2.
+# The Mind holds the bot list. botctl reads it with ONE machine token of scope bots:report (GET .../bots/registry) and reports check
+# results and state changes with it (POST .../bots/report). It never edits the list as a person: that is the MCP tools' job
+# (list_bots, get_bot, upsert_bot, retire_bot). Off unless BOTCTL_MIND_URL (the Mind's https address) and BOTCTL_MIND_ID are set;
+# the token comes from the Keychain label BOTCTL_MIND_LABEL (default botctl-mind-report), or BOTCTL_MIND_TOKEN. The token goes to curl
+# in a 0600 header file, never argv. A Mind that does not answer is a warning: the local registry file stands.
+MIND_LABEL=${BOTCTL_MIND_LABEL:-botctl-mind-report}
+TOUCHED=''; HIST_NEW=''; MIND_OUT=''; MIND_HTTP=''
+
+mind_on() { [ -n "${BOTCTL_MIND_URL:-}" ] && [ -n "${BOTCTL_MIND_ID:-}" ]; }
+mind_token() { if [ -n "${BOTCTL_MIND_TOKEN:-}" ]; then printf '%s' "$BOTCTL_MIND_TOKEN"; else security find-generic-password -s "$MIND_LABEL" -w 2>/dev/null; fi; }
+mind_source() { printf '%s' "${BOTCTL_SOURCE:-botctl-$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._\n-' '-')}" | cut -c1-40; }
+
+# The token's expiry date (YYYY-MM-DD) from its payload (base64url JSON before the first dot); empty when it cannot be read.
+mind_token_exp() {
+  local t p e; t=$(mind_token) || return 0; [ -n "$t" ] || return 0
+  p=$(printf '%s' "${t%%.*}" | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p+="="; done
+  e=$(printf '%s' "$p" | { base64 -d 2>/dev/null || base64 -D 2>/dev/null; } | jq -r '.exp // empty' 2>/dev/null || true)
+  [ -n "$e" ] || return 0
+  date -u -r "$e" +%F 2>/dev/null || date -u -d "@$e" +%F 2>/dev/null || true
+}
+mind_token_info() { local e; e=$(mind_token_exp); if [ -n "$e" ]; then echo "expires $e"; elif [ -n "$(mind_token)" ]; then echo "expiry unreadable"; else echo "missing"; fi; }
+mind_token_ok() { local e; e=$(mind_token_exp); [ -n "$e" ] && [[ $e > "$(today)" ]]; }
+
+# mind_call METHOD PATH [BODYFILE]: sets MIND_HTTP to the HTTP status (000 = no answer) and leaves the answer body in $MIND_OUT. Not run in a $(...) so both stay set.
+mind_call() {
+  local tok hf code url
+  tok=$(mind_token || true); MIND_OUT=$(mktemp)
+  [ -n "$tok" ] || { MIND_HTTP=000; return 0; }
+  case $BOTCTL_MIND_URL in https://*) ;; *) echo "botctl: BOTCTL_MIND_URL must start with https://; the token is not sent" >&2; MIND_HTTP=000; return 0 ;; esac
+  hf=$(mktemp); chmod 600 "$hf"; printf 'Authorization: Bearer %s\n' "$tok" > "$hf"
+  url="${BOTCTL_MIND_URL%/}/api/v1/minds/$BOTCTL_MIND_ID/bots$2"
+  if [ "$1" = POST ]; then
+    code=$(curl -sS -o "$MIND_OUT" -w '%{http_code}' --max-time 25 -H "@$hf" -H 'Content-Type: application/json' --data-binary "@$3" "$url" 2>/dev/null) || code=000
+  else
+    code=$(curl -sS -o "$MIND_OUT" -w '%{http_code}' --max-time 25 -H "@$hf" "$url" 2>/dev/null) || code=000
+  fi
+  rm -f "$hf"; MIND_HTTP=$code
+}
+
+# BI17: the Mind's list becomes the cached registry. Bots only on this computer are kept and named (add them with upsert_bot).
+mind_pull() {
+  mind_on || return 0
+  REG=${REG:-$(registry_path)}
+  local tmp errs; mind_call GET /registry
+  if [ "$MIND_HTTP" != 200 ]; then rm -f "$MIND_OUT"; echo "botctl: the Mind did not answer ($MIND_HTTP); using the local registry" >&2; return 0; fi
+  tmp=$(mktemp)
+  # Mind wins, but where a secret comes from and goes to is confirmed on this computer: a bot whose secret or used_by is new here
+  # (a new bot, or a change made in the Mind) is marked unconfirmed, and sync and rotate skip it until `botctl confirm ID`. Anyone who can
+  # edit the Mind's list could otherwise point the next sync or rotate at another 1Password item or another repo.
+  jq -c --slurpfile loc "$REG" '.bots as $m | $m + [$loc[0][] | select(.id as $i | ($m | map(.id) | index($i)) | not)]' "$MIND_OUT" > "$tmp" 2>/dev/null || true
+  errs=$([ -s "$tmp" ] && validate_file "$tmp" || echo "empty answer")
+  if [ -n "$errs" ]; then rm -f "$tmp" "$MIND_OUT"; echo "botctl: the Mind's list is not usable ($(printf '%s' "$errs" | head -1)); using the local registry" >&2; return 0; fi
+  local only; only=$(jq -r --slurpfile m "$MIND_OUT" '($m[0].bots | map(.id)) as $ids | .[] | select(.id as $i | ($ids | index($i)) | not) | .id' "$REG" | tr '\n' ' ')
+  [ -z "$only" ] || echo "botctl: only on this computer, not in the Mind: $only(add them with upsert_bot; botctl import prints them)" >&2
+  local newun; newun=$(jq -r --slurpfile loc "$REG" '$loc[0] as $l | .bots[] | . as $e | ([$l[] | select(.id == $e.id)][0]) as $o
+    | select(($e.secret // null) != null or (($e.used_by // []) | length) > 0)
+    | select($o == null or ($e.secret // null) != ($o.secret // null) or ($e.used_by // []) != ($o.used_by // [])) | .id' "$MIND_OUT")
+  if [ -n "$newun" ]; then
+    mkdir -p "$STATE"; { [ ! -f "$STATE/unconfirmed" ] || cat "$STATE/unconfirmed"; printf '%s\n' "$newun"; } | sort -u > "$STATE/unconfirmed.n" && mv "$STATE/unconfirmed.n" "$STATE/unconfirmed"
+    echo "botctl: new or changed secret/used_by from the Mind, not synced or rotated until confirmed: $(printf '%s' "$newun" | tr '\n' ' ')(botctl confirm ID)" >&2
+  fi
+  cat "$tmp" > "$REG"; rm -f "$tmp" "$MIND_OUT"
+}
+cmd_pull() { registry_load; mind_on || die "set BOTCTL_MIND_URL and BOTCTL_MIND_ID first"; mind_pull; echo "registry: $(jq length "$REG") bots (from the Mind)"; }
+cmd_import() { registry_load; jq '.' "$REG"; }
+
+# mind_post JSON: sends one report; says so on stderr when it fails. Returns 0 when the Mind took it.
+mind_post() {
+  mind_on || return 0
+  local bf; bf=$(mktemp); printf '%s' "$1" > "$bf"; mind_call POST /report "$bf"; rm -f "$bf" "$MIND_OUT"
+  [ "$MIND_HTTP" = 200 ] && return 0
+  echo "botctl: the Mind did not take the report ($MIND_HTTP); the local files are unchanged" >&2; return 1
+}
+# BI18: the daily check's results (no state: the Mind's own state stands).
+mind_report_check() {
+  mind_on || return 0
+  mind_post "$(printf '%s' "$1" | jq -c --arg src "$(mind_source)" '{source:$src, checkedAt, results:[.results[]|{id,level,reasons}]}')" || true
+}
+# mind_note ID [DATE WORD]: remember that this run changed a bot's state (and which fixed history word it added).
+mind_note() { TOUCHED+=" $1"; [ -z "${2:-}" ] || HIST_NEW+="$1"$'\t'"$2"$'\n'; }
+# BI18: at exit, the state of every bot this run changed goes to the Mind: status, expires, rotated and history lines that are a date plus a fixed word.
+mind_push_touched() {
+  mind_on || return 0; [ -n "$TOUCHED" ] || return 0; [ -n "${REG:-}" ] && [ -r "$REG" ] || return 0
+  local state
+  state=$(printf '%s' "$HIST_NEW" | jq -Rn --argjson reg "$(cat "$REG")" --arg ids "$TOUCHED" '
+    [inputs | select(length > 0) | split("\t") | {id: .[0], h: .[1]}] as $h
+    | ($ids | split(" ") | map(select(length > 0)) | unique)
+    | map(. as $i | ($reg[] | select(.id == $i)) as $e
+        | {id: $i, status: ($e.status // "active"), expires: ($e.expires // ""), rotated: ($e.rotated // ""),
+           historyAppend: [$h[] | select(.id == $i) | .h | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2} (rotated|setup finished|rotation rolled back|flagged|resolved)$"))]})' 2>/dev/null) || return 0
+  [ -n "$state" ] || return 0
+  mind_post "$(jq -nc --arg src "$(mind_source)" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson st "$state" '{source:$src, checkedAt:$at, results:[], state:$st}')" || true
+}
+
+# Unconfirmed bots (see mind_pull): sync and rotate skip them with a line naming the fix.
+mind_unconfirmed() { [ -f "$STATE/unconfirmed" ] && grep -qxF "$1" "$STATE/unconfirmed"; }
+mind_guard() { mind_unconfirmed "$1" || return 0; echo "skip $1: its secret or used_by came from the Mind and is not confirmed here; run: botctl confirm $1" >&2; return 1; }
+cmd_confirm() {
+  [ $# -eq 1 ] || die "usage: botctl confirm ID"
+  registry_load; local e; e=$(registry_get "$1")
+  echo "Bot:     $1"; echo "Secret:  $(ef "$e" secret)"; echo "Targets:"; printf '%s' "$e" | jq -r '(.used_by // [])[]' | sed 's/^/  /'
+  mind_unconfirmed "$1" || { echo "$1 is already confirmed"; return 0; }
+  ask "Read this secret and sync it to these targets from this computer? [y/N] "
+  case $REPLY in y|Y|yes) ;; *) echo "$1 stays unconfirmed"; return 1 ;; esac
+  { grep -vxF "$1" "$STATE/unconfirmed" || true; } > "$STATE/unconfirmed.n"; mv "$STATE/unconfirmed.n" "$STATE/unconfirmed"; echo "$1 confirmed"
+}

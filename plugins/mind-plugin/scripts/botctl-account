@@ -1,0 +1,42 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# botctl-account - `botctl recover` (DESIGN.md "Bot identities" BI10). Sourced by botctl (it uses botctl's registry, die and ef helpers). Bash 3.2.
+appeal_url() { case $1 in roblox) echo https://www.roblox.com/support ;; github) echo https://support.github.com/contact ;; *) echo '' ;; esac; }
+cmd_recover() {
+  [ $# -ge 1 ] || die "usage: botctl recover ID [--note T | --resolved]"
+  local id=$1 note='' resolved=0; shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --resolved) resolved=1 ;;
+      --note) [ $# -ge 2 ] || die "--note needs a value"; note=$2; shift ;;
+      *) die "unknown option $1" ;;
+    esac; shift
+  done
+  registry_load
+  local e; e=$(registry_get "$id")
+  if [ "$resolved" = 1 ]; then set_state "$id" status active; hist_add "$id" "resolved${note:+: $note}"; echo "$id is active again"; return 0; fi
+  local user purpose machine created st plat url
+  user=$(ef "$e" username); purpose=$(ef "$e" purpose); machine=$(ef "$e" machine); created=$(ef "$e" created); st=$(ef "$e" status)
+  plat=$(ef "$e" platform); url=$(appeal_url "$plat")
+  echo "Bot:        $id ($plat)"; echo "Username:   ${user:--}"; echo "Purpose:    $purpose"; echo "Machine:    ${machine:--}"
+  echo "Created:    ${created:--}"; echo "Status:     ${st:--} (will become flagged)"
+  echo "History:"; printf '%s' "$e" | jq -r '(.history//[])[]' | sed 's/^/  /'
+  [ -z "$url" ] || echo "Appeal at:  $url"
+  cat <<EOF
+
+--- draft appeal (edit before sending) ---
+Hello,
+
+My account "${user:-<username>}" ($plat) appears to be locked or flagged. It is an automation account that I
+created ${created:+on $created }for this purpose: $purpose.${machine:+ It is used only from one machine ($machine).}
+It has two-step sign-in turned on and I hold its recovery codes. Please review it and restore access.
+${note:+Details: $note
+}
+Thank you.
+--- end ---
+EOF
+  set_state "$id" status flagged; hist_add "$id" "flagged${note:+: $note}"
+  echo "status set to flagged; after it is fixed run: botctl recover $id --resolved"
+}

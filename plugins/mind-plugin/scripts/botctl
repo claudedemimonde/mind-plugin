@@ -1,0 +1,463 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# botctl - bot identities (GitHub App keys, API keys, tokens, bot accounts) with every secret only in 1Password
+# (DESIGN.md "Bot identities", BI1-BI14). Bash 3.2. 1Password holds only secrets; all else is in the registry.
+#   botctl doctor [--json]      is this computer set up (jq, gh, op, vaults, registry, daily-check token)
+#   botctl list                 table of every bot (registry only, no 1Password)
+#   botctl add ID --platform P --kind K --purpose T [--secret REF] [--used-by a,b] [--rotate R] [--rotate-url U]
+#                 [--probe NAME [--probe-arg k=v]...] [--old-dies] [--expires D]
+#   botctl new PLATFORM ID --purpose T --email-base user@domain [--machine M]   item before account
+#   botctl finish ID            check the account is fully set up (2-step code + recovery codes), then mark it active
+#   botctl check [--notify] [--json]   status, expiry, item, probe; writes last-check.json; exit 1 on any fail
+#   botctl sync ID|--all        push each secret to where it is used (gh secrets); never on a command line
+#   botctl rotate ID [--resume] guided key rotation: new key checked before anything is synced
+#   botctl recover ID [--note T | --resolved]   flagged or locked account: facts, appeal text, status
+#   botctl install-daily [--uninstall]   launchd job: botctl check --notify every day at 09:00
+#   botctl pull                 cache the Mind's bot list in the registry file (check does this itself)
+#   botctl import               print the local registry as JSON (an agent sends each bot to the Mind with upsert_bot)
+#   botctl confirm ID           confirm a bot's secret and targets that came from the Mind, so sync and rotate use them
+#
+# Registry: JSON array in BOTCTL_REGISTRY, else ~/.config/botctl/registry.json (created as [] when missing); the Mind's list is
+# cached there (BI15). Entries are checked by botctl-registry.jq (unknown fields refused); no secrets, only op:// references:
+#   id, platform, kind, purpose, secret, used_by, rotate, rotate_url, probe, old_dies_on_rotate, machine, username, created,
+#   state (status, expires, rotated, history): DESIGN.md BI2. Key items live in vault BOTCTL_VAULT (default Bots); accounts in
+# BOTCTL_ACCOUNT_VAULT (default Bots-Accounts), which the daily check's read-only service account cannot read (Keychain label
+# BOTCTL_SA_LABEL, default botctl-op-sa). Per-user files go in BOTCTL_STATE_DIR (default ~/.config/botctl). The Mind side
+# (botctl-mind): BOTCTL_MIND_URL, BOTCTL_MIND_ID, Keychain label BOTCTL_MIND_LABEL (default botctl-mind-report).
+set -euo pipefail
+BOTCTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+VAULT=${BOTCTL_VAULT:-Bots}
+ACCT_VAULT=${BOTCTL_ACCOUNT_VAULT:-Bots-Accounts}
+SA_LABEL=${BOTCTL_SA_LABEL:-botctl-op-sa}
+STATE=${BOTCTL_STATE_DIR:-$HOME/.config/botctl}
+LABEL=com.projectmind.botctl-check
+die() { echo "botctl: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"; }
+today() { echo "${BOTCTL_TODAY:-$(date +%F)}"; }
+ID_RE='^[a-z0-9][a-z0-9-]{1,62}$'
+valid_id() { [[ $1 =~ $ID_RE ]]; }
+valid_date() {
+  [[ $1 =~ ^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$ ]] || return 1
+  jq -ne --arg d "$1" '(($d+"T00:00:00Z")|fromdateiso8601)|true' >/dev/null 2>&1
+}
+days_left() {
+  jq -nr --arg d "$1" --arg t "$(today)" \
+    '(($d+"T00:00:00Z")|fromdateiso8601) as $e | (($t+"T00:00:00Z")|fromdateiso8601) as $n | (($e-$n)/86400|floor)'
+}
+
+registry_path() { echo "${BOTCTL_REGISTRY:-$STATE/registry.json}"; }
+validate_file() { jq -r -f "$BOTCTL_DIR/botctl-registry.jq" "$1" 2>&1; }
+registry_load() { # sets REG; creates an empty registry when missing
+  need jq
+  REG=$(registry_path)
+  if [ ! -e "$REG" ]; then mkdir -p "$(dirname "$REG")"; echo '[]' > "$REG"; fi
+  [ -r "$REG" ] || die "registry not readable: $REG"
+  local errs; errs=$(validate_file "$REG")
+  [ -z "$errs" ] || { echo "$errs" >&2; die "registry is invalid: $REG"; }
+}
+registry_save() { # reads the new registry on stdin; validates before it replaces the old one
+  local tmp errs; tmp=$(mktemp); cat > "$tmp"
+  errs=$(validate_file "$tmp")
+  [ -z "$errs" ] || { rm -f "$tmp"; echo "$errs" >&2; die "refusing to write an invalid registry"; }
+  cat "$tmp" > "$REG"; rm -f "$tmp"
+}
+registry_get() { local e; e=$(jq -c --arg id "$1" '.[]|select(.id==$id)' "$REG"); [ -n "$e" ] || die "no registry entry $1"; echo "$e"; }
+registry_has() { jq -e --arg id "$1" 'any(.[];.id==$id)' "$REG" >/dev/null; }
+registry_ids() { jq -r '.[].id' "$REG"; }
+registry_append() { jq --argjson e "$1" '. + [$e]' "$REG" | registry_save; }
+registry_update() { # id jq-filter [jq args]: the filter runs on that entry
+  local id=$1 f=$2; shift 2
+  jq --arg id "$id" "$@" "map(if .id==\$id then ($f) else . end)" "$REG" | registry_save
+}
+# shellcheck disable=SC2016 # jq programs: $ is jq's
+set_state() { registry_update "$1" '.[$k]=$v' --arg k "$2" --arg v "$3"; mind_note "$1"; }
+# shellcheck disable=SC2016
+hist_add() { registry_update "$1" '.history=((.history//[])+[$h])' --arg h "$(today) $2"; mind_note "$1" "$(today) ${2%%:*}"; }
+ef() { printf '%s' "$1" | jq -r --arg k "$2" '.[$k] // empty'; }
+
+ref_vault() { local r=${1#op://}; echo "${r%%/*}"; }
+ref_item() { local r=${1#op://}; r=${r#*/}; echo "${r%%/*}"; }
+ref_field() { local r=${1#op://}; r=${r#*/}; echo "${r#*/}"; }
+item_json() { op item get "$2" --vault "$1" --format json 2>/dev/null; }
+jf() { printf '%s' "$1" | jq -r --arg l "$2" '[.fields[]?|select(.label==$l)][0].value // empty'; }
+# shellcheck disable=SC2016 # op_set VAULT ITEM FIELD [1]: FIELD=$BOTCTL_V (1: "previous"=$BOTCTL_P); item JSON piped to op, secrets never in argv
+op_set() { local ij; ij=$(item_json "$1" "$2") || return 1; printf '%s' "$ij" | jq --arg f "$3" --arg prev "${4:-0}" 'def setf($k; $v):
+  ([.fields[]?|(.id==$k or .label==$k)]|index(true)) as $i | if $i==null then .fields=((.fields//[])+[{label:$k,type:"CONCEALED",value:$v}]) else .fields[$i].value=$v end;
+  setf($f; $ENV.BOTCTL_V) | if $prev=="1" then setf("previous"; $ENV.BOTCTL_P) else . end' | op item edit "$2" --vault "$1" >/dev/null; }
+ask() { printf '%s' "$1" >&2; IFS= read -r REPLY || REPLY=; }
+run_timeout() { # secs cmd...: runs the command itself in the background; 143 when it ran too long (and was killed)
+  local s=$1 pid w rc; shift
+  "$@" & pid=$!
+  ( sleep "$s"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 & w=$!
+  wait "$pid" 2>/dev/null && rc=0 || rc=$?
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true
+  return "$rc"
+}
+
+b64u() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+mint_jwt() { # app_id pem
+  local now h p sig; now=$(date +%s)
+  h=$(printf '{"alg":"RS256","typ":"JWT"}' | b64u)
+  p=$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' $((now - 60)) $((now + 540)) "$1" | b64u)
+  sig=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -sign <(printf '%s\n' "$2") | b64u) || return 1
+  printf '%s.%s.%s' "$h" "$p" "$sig"
+}
+# probe_run ENTRY SECRET: 0 healthy, 1 failed, 2 timed out. The secret goes to curl in a 0600 header file, not argv.
+probe_run() {
+  local e=$1 sec=$2 name url hdr='' code rc=0
+  name=$(printf '%s' "$e" | jq -r '.probe.probe // empty'); [ -n "$name" ] || return 0
+  a() { printf '%s' "$e" | jq -r --arg k "$1" '.probe.args[$k] // empty'; }
+  case $name in
+    github-app) local jwt; jwt=$(mint_jwt "$(a app_id)" "$sec") || return 1; url=https://api.github.com/app; hdr="Authorization: Bearer $jwt" ;;
+    gh-token) if [ "$(a mode)" = installation ]; then url=https://api.github.com/installation/repositories; else url=https://api.github.com/user; fi
+      hdr="Authorization: Bearer $sec" ;;
+    roblox-opencloud) url="https://apis.roblox.com/cloud/v2/universes/$(a universe_id)"; hdr="x-api-key: $sec" ;;
+    http-200) url=$(a url) ;;
+  esac
+  local hf out_f; hf=$(mktemp); out_f=$(mktemp); chmod 600 "$hf"
+  [ -z "$hdr" ] || printf '%s\n' "$hdr" > "$hf"
+  if [ -n "$hdr" ]; then
+    run_timeout "${BOTCTL_PROBE_TIMEOUT:-30}" curl -sS -o /dev/null -w '%{http_code}' --max-time 25 -H "@$hf" "$url" >"$out_f" 2>/dev/null || rc=$?
+  else
+    run_timeout "${BOTCTL_PROBE_TIMEOUT:-30}" curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "$url" >"$out_f" 2>/dev/null || rc=$?
+  fi
+  code=$(cat "$out_f"); rm -f "$hf" "$out_f"
+  [ "$rc" -lt 128 ] || return 2
+  [ "$code" = 200 ]
+}
+
+cmd_doctor() {
+  local json=0 lines='' bad=0
+  [ "${1:-}" = "--json" ] && json=1
+  chk() { # name hint cmd...
+    local name=$1 hint=$2; shift 2
+    if "$@" >/dev/null 2>&1; then lines+="$name"$'\t'1$'\t'$'\n'; else lines+="$name"$'\t'0$'\t'"$hint"$'\n'; bad=1; fi
+  }
+  reg_ok() { local r; r=$(registry_path); [ ! -e "$r" ] || [ -z "$(validate_file "$r")" ]; }
+  chk "jq installed" "brew install jq" command -v jq
+  chk "gh installed" "brew install gh" command -v gh
+  chk "op installed" "install the 1Password CLI: brew install 1password-cli" command -v op
+  chk "op signed in" "open the 1Password app, turn on Settings > Developer > integrate with the CLI, then run: op whoami" op whoami
+  chk "vault $VAULT exists" "create a vault named $VAULT in the 1Password app (or ask for access to it)" op vault get "$VAULT"
+  chk "vault $ACCT_VAULT exists" "create a vault named $ACCT_VAULT for bot accounts (do not share it with the service account)" op vault get "$ACCT_VAULT"
+  if mind_on; then chk "Mind report token ($(mind_token_info))" "mint a bots:report token (a Mind admin does this), then: security add-generic-password -s $MIND_LABEL -a \"\$USER\" -w" mind_token_ok; fi
+  chk "registry readable and valid" "fix the entries named by: botctl list (file: $(registry_path))" reg_ok
+  chk "daily-check token in Keychain" "make a read-only 1Password service account for $VAULT only, then: security add-generic-password -s $SA_LABEL -a \"\$USER\" -w (it asks for the token)" \
+    security find-generic-password -s "$SA_LABEL" -w
+  if [ "$json" = 1 ]; then
+    printf '%s' "$lines" | jq -Rn '[inputs|select(length>0)|split("\t")|{check:.[0],ok:(.[1]=="1"),hint:(.[2]//"")}]'
+  else
+    printf '%s' "$lines" | while IFS=$'\t' read -r n ok h; do
+      [ -z "$n" ] && continue
+      if [ "$ok" = 1 ]; then echo "ok   $n"; else echo "FAIL $n — $h"; fi
+    done
+  fi
+  return "$bad"
+}
+
+cmd_list() {
+  registry_load
+  printf '%-26s %-10s %-15s %-14s %-11s %-9s %s\n' ID PLATFORM KIND STATUS EXPIRES DAYS-LEFT ROTATE
+  local id e st ex dl
+  for id in $(registry_ids); do
+    e=$(registry_get "$id"); st=$(ef "$e" status); ex=$(ef "$e" expires); dl=''
+    if [ -n "$ex" ] && valid_date "$ex"; then dl=$(days_left "$ex"); fi
+    printf '%-26s %-10s %-15s %-14s %-11s %-9s %s\n' "$id" "$(ef "$e" platform)" "$(ef "$e" kind)" "${st:-active}" "${ex:--}" "${dl:--}" "$(ef "$e" rotate)"
+  done
+}
+
+cmd_add() {
+  [ $# -ge 1 ] || die "usage: botctl add ID --platform P --kind K --purpose T [options]"
+  local id=$1 plat='' kind='' purpose='' secret='' used='' rot='' rurl='' probe='' pargs='' old=false exp=''; shift
+  valid_id "$id" || die "bad id: need $ID_RE"
+  while [ $# -gt 0 ]; do
+    case $1 in --old-dies) old=true; shift; continue ;; esac
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in
+      --platform) plat=$2 ;; --kind) kind=$2 ;; --purpose) purpose=$2 ;; --secret) secret=$2 ;; --used-by) used=$2 ;;
+      --rotate) rot=$2 ;; --rotate-url) rurl=$2 ;; --probe) probe=$2 ;; --probe-arg) pargs+="$2"$'\n' ;; --expires) exp=$2 ;;
+      *) die "unknown option $1" ;;
+    esac; shift 2
+  done
+  [ -z "$exp" ] || valid_date "$exp" || die "--expires must be YYYY-MM-DD"
+  registry_load
+  if [ -z "$secret" ] && [ "$kind" != install ]; then
+    if [ "$kind" = account ]; then secret="op://$ACCT_VAULT/$id/password"; else secret="op://$VAULT/$id/credential"; fi
+  fi
+  if [ -z "$rot" ]; then if [ "$kind" = api-key ] || [ "$kind" = pat ] || [ "$kind" = github-app-key ]; then rot=guided; else rot=none; fi; fi
+  registry_append "$(jq -n --arg id "$id" --arg p "$plat" --arg k "$kind" --arg pu "$purpose" --arg s "$secret" --arg ub "$used" --arg r "$rot" \
+    --arg ru "$rurl" --arg pr "$probe" --arg pa "$pargs" --argjson old "$old" --arg ex "$exp" --arg d "$(today)" \
+    '{id:$id,platform:$p,kind:$k,purpose:$pu} + (if $s!="" then {secret:$s} else {} end)
+     + {used_by:($ub|split(",")|map(select(.!=""))),rotate:$r} + (if $ru!="" then {rotate_url:$ru} else {} end)
+     + (if $pr!="" then {probe:{probe:$pr,args:($pa|split("\n")|map(select(.!=""))|map(split("=")|{(.[0]):(.[1:]|join("="))})|add // {})}} else {} end)
+     + (if $old then {old_dies_on_rotate:true} else {} end) + {status:"active",expires:$ex,history:[$d+" added"]}')"
+  echo "added $id to the registry ($REG)"
+  if [ -n "$secret" ] && [ "$kind" != account ]; then
+    if ! { command -v op >/dev/null 2>&1 && item_json "$(ref_vault "$secret")" "$(ref_item "$secret")" >/dev/null; }; then
+      echo "No 1Password item $(ref_item "$secret") yet. Make it (the secret is never typed here):"
+      echo "  op item create --vault $(ref_vault "$secret") --category \"API Credential\" --title $(ref_item "$secret")"
+      echo "then open the item in the 1Password app and paste the key into its \"$(ref_field "$secret")\" field."
+    fi
+  fi
+}
+signup_url() { case $1 in github) echo https://github.com/signup ;; roblox) echo https://www.roblox.com/ ;; *) echo '' ;; esac; }
+cmd_new() {
+  [ $# -ge 2 ] || die "usage: botctl new PLATFORM ID --purpose T --email-base user@domain [--machine M]"
+  local plat=$1 id=$2 purpose='' base='' machine=''; shift 2
+  while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case $1 in --purpose) purpose=$2 ;; --email-base) base=$2 ;; --machine) machine=$2 ;; *) die "unknown option $1" ;; esac; shift 2
+  done
+  valid_id "$id" || die "bad id: need $ID_RE"
+  [ -n "$purpose" ] || die "--purpose is needed"
+  [[ $base =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[A-Za-z]+$ ]] || die "--email-base must look like user@domain"
+  registry_load; need op
+  ! registry_has "$id" || die "the registry already has $id: refusing"
+  item_json "$ACCT_VAULT" "$id" >/dev/null && die "1Password item $id already exists in $ACCT_VAULT: refusing"
+  local email="${base%@*}+$id@${base#*@}"
+  op item create --vault "$ACCT_VAULT" --category Login --title "$id" --generate-password='letters,digits,symbols,32' \
+    "username=$email" "recovery codes[concealed]=" >/dev/null
+  registry_append "$(jq -n --arg id "$id" --arg p "$plat" --arg pu "$purpose" --arg s "op://$ACCT_VAULT/$id/password" --arg m "$machine" \
+    --arg u "$email" --arg d "$(today)" \
+    '{id:$id,platform:$p,kind:"account",purpose:$pu,secret:$s,used_by:[],rotate:"none",username:$u,created:$d,status:"pending-setup",expires:"",history:[$d+" created"]}
+     + (if $m!="" then {machine:$m} else {} end)')"
+  echo "created 1Password item $id in $ACCT_VAULT (username $email, generated password)"
+  local u; u=$(signup_url "$plat"); [ -z "$u" ] || echo "Sign-up page: $u"
+  echo "Next:"
+  echo "  1. Sign up with the username and password from the 1Password item (copy them from the app)."
+  echo "  2. Turn on 2-step sign-in with an authenticator app. Save its secret in the item's one-time password field (in the 1Password app)."
+  echo "  3. Save the recovery codes in the item's \"recovery codes\" field."
+  echo "  4. Run: botctl finish $id"
+}
+cmd_finish() {
+  [ $# -eq 1 ] || die "usage: botctl finish ID"
+  valid_id "$1" || die "bad id"; registry_load; need op
+  local e ref ij otp rc missing=0; e=$(registry_get "$1"); ref=$(ef "$e" secret)
+  [ "$(ef "$e" kind)" = account ] || die "$1 is not an account"
+  ij=$(item_json "$(ref_vault "$ref")" "$(ref_item "$ref")") || die "no 1Password item for $1"
+  otp=$(printf '%s' "$ij" | jq -r '[.fields[]?|select(.type=="OTP")|.value][0] // empty')
+  rc=$(jf "$ij" "recovery codes")
+  [ -n "$otp" ] || { echo "missing: one-time password (2-step code) field has no value"; missing=1; }
+  [ -n "$rc" ] || { echo "missing: \"recovery codes\" field is empty"; missing=1; }
+  [ "$missing" = 0 ] || exit 1
+  set_state "$1" status active; hist_add "$1" "setup finished"
+  echo "$1 is active"
+}
+
+# Reasons are fixed codes: expired expires_soon probe_failed probe_timeout flagged pending_setup op_unavailable item_missing.
+level_of() { # codes -> ok|warn|fail|unknown
+  case ",$1," in *,expired,*|*,probe_failed,*|*,probe_timeout,*|*,flagged,*|*,item_missing,*) echo fail ;;
+    *,expires_soon,*|*,pending_setup,*) echo warn ;; *,op_unavailable,*) echo unknown ;; *) echo ok ;; esac
+}
+RES=''; OP_UP=0
+check_one() {
+  local id=$1 e kind st ex d ref reasons='' sec rc=0 level hasp
+  e=$(registry_get "$id"); kind=$(ef "$e" kind); st=$(ef "$e" status); st=${st:-active}; ex=$(ef "$e" expires); ref=$(ef "$e" secret)
+  add() { reasons+="${reasons:+,}$1"; }
+  if [ "$st" != retired ]; then
+    [ "$st" != flagged ] || add flagged
+    [ "$st" != pending-setup ] || add pending_setup
+    if [ -n "$ex" ] && valid_date "$ex"; then
+      d=$(days_left "$ex")
+      if [ "$d" -lt 0 ]; then add expired; elif [ "$d" -le 14 ]; then add expires_soon; fi
+    fi
+    # Accounts are in a vault the read-only service account cannot read, so they are not read here.
+    hasp=$(printf '%s' "$e" | jq -r '.probe.probe // empty')
+    if [ "$st" != pending-setup ] && [ "$kind" != account ] && { [ -n "$hasp" ] || [ -n "$ref" ]; }; then
+      if [ -z "$ref" ]; then probe_run "$e" "" || rc=$?
+      elif [ "$OP_UP" != 1 ]; then add op_unavailable
+      elif ! item_json "$(ref_vault "$ref")" "$(ref_item "$ref")" >/dev/null; then add item_missing
+      elif [ -n "$hasp" ]; then
+        sec=$(op read "$ref" 2>/dev/null || true)
+        if [ -z "$sec" ]; then add item_missing; else probe_run "$e" "$sec" || rc=$?; fi
+      fi
+      case $rc in 0) ;; 2) add probe_timeout ;; *) add probe_failed ;; esac
+    fi
+  fi
+  level=$(level_of "$reasons")
+  RES+="$id"$'\t'"$level"$'\t'"$reasons"$'\t'"$ex"$'\t'"$st"$'\n'
+}
+cmd_check() {
+  local notify=0 json=0
+  while [ $# -gt 0 ]; do case $1 in --notify) notify=1 ;; --json) json=1 ;; *) die "unknown option $1" ;; esac; shift; done
+  registry_load; mind_pull
+  if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ]; then # launchd has no desktop sign-in: use the read-only service account
+    local t; t=$(security find-generic-password -s "$SA_LABEL" -w 2>/dev/null || true)
+    [ -z "$t" ] || export OP_SERVICE_ACCOUNT_TOKEN="$t"
+  fi
+  if command -v op >/dev/null 2>&1 && op whoami >/dev/null 2>&1; then OP_UP=1; fi
+  local id out
+  for id in $(registry_ids); do check_one "$id"; done
+  out=$(printf '%s' "$RES" | jq -Rn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{checkedAt:$at, results:[inputs|select(length>0)|split("\t")|{id:.[0],level:.[1],reasons:(.[2]|if .=="" then [] else split(",") end),
+      expires:(.[3]|if .=="" then null else . end),status:(.[4]|if .=="" then null else . end)}]}')
+  mkdir -p "$STATE"; printf '%s\n' "$out" > "$STATE/last-check.json"; mind_report_check "$out"
+  if [ "$json" = 1 ]; then printf '%s\n' "$out"
+  else printf '%s' "$RES" | awk -F'\t' '{printf "%-7s %s%s\n", $2, $1, ($3=="" ? "" : " — " $3)}'; fi
+  local bad
+  bad=$(printf '%s' "$out" | jq -r '[.results[]|select(.level!="ok")|.id]|join(",")')
+  if [ "$notify" = 1 ] && [ -n "$bad" ]; then
+    osascript -e "display notification \"needs a look: $bad\" with title \"botctl\"" >/dev/null 2>&1 || true
+  fi
+  [ "$(printf '%s' "$out" | jq '[.results[]|select(.level=="fail")]|length')" = 0 ]
+}
+
+SYNC_STATE=''; SYNC_ONLY_FAILED=0
+sync_target() { # id ref target: prints one line, 0 = done
+  local id=$1 ref=$2 t=$3 secret repo org name
+  case $t in manual:*) echo "manual: $id — ${t#manual:}"; return 0 ;; esac
+  need op; need gh
+  secret=$(op read "$ref" 2>/dev/null || true)
+  if [ -z "$secret" ]; then echo "FAIL $id -> $t (cannot read the secret)"; return 1; fi
+  case $t in
+    gh:*) repo=${t#gh:}; name=${repo##*:}; repo=${repo%:*}
+      if printf '%s' "$secret" | gh secret set "$name" -R "$repo" >/dev/null 2>&1; then echo "ok   $id -> $repo $name"; else echo "FAIL $id -> $repo $name"; return 1; fi ;;
+    gh-org:*) org=${t#gh-org:}; name=${org##*:}; org=${org%:*}
+      # gh's default visibility for an org secret is private; an existing secret's visibility is left to gh.
+      if printf '%s' "$secret" | gh secret set "$name" --org "$org" >/dev/null 2>&1; then echo "ok   $id -> org $org $name"; else echo "FAIL $id -> org $org $name"; return 1; fi ;;
+  esac
+}
+sync_one() { # id; with SYNC_STATE set, records each target's result there; returns 1 when any target failed
+  local id=$1 e ref t rc=0 ok
+  e=$(registry_get "$id"); ref=$(ef "$e" secret); mind_guard "$id" || return 1
+  [ -n "$ref" ] || { echo "$id has no secret to sync"; return 0; }
+  while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    if [ -n "$SYNC_STATE" ] && [ "$SYNC_ONLY_FAILED" = 1 ] && jq -e --arg t "$t" '.targets[]|select(.target==$t and .ok)' "$SYNC_STATE" >/dev/null; then continue; fi
+    if sync_target "$id" "$ref" "$t"; then ok=true; else ok=false; rc=1; fi
+    [ -z "$SYNC_STATE" ] || { jq --arg t "$t" --argjson ok "$ok" '.targets|=map(if .target==$t then .ok=$ok else . end)' "$SYNC_STATE" > "$SYNC_STATE.n" && mv "$SYNC_STATE.n" "$SYNC_STATE"; }
+  done < <(jq -r --arg id "$id" '.[]|select(.id==$id)|.used_by[]?' "$REG")
+  return "$rc"
+}
+cmd_sync() {
+  [ $# -eq 1 ] || die "usage: botctl sync ID|--all"
+  registry_load; local id rc=0
+  if [ "$1" = --all ]; then for id in $(registry_ids); do mind_guard "$id" || continue; sync_one "$id" || rc=1; done
+  else registry_get "$1" >/dev/null; sync_one "$1" || rc=1; fi
+  return "$rc"
+}
+
+auto_rotate_new_key() { echo "botctl: no auto rotator for $1 yet; use guided" >&2; exit 2; }
+shape_ok() { # kind platform value: does it look like that kind of key?
+  local kind=$1 plat=$2 v=$3
+  if [ "$kind" = github-app-key ]; then [[ $v == "-----BEGIN"*"PRIVATE KEY-----"* ]]; return; fi
+  [[ $v != *$'\n'* && $v != *[[:space:]]* ]] || return 1
+  if [ "$plat" = github ] && [ "$kind" = pat ]; then [[ $v =~ ^(ghp_|github_pat_|gho_|ghu_|ghs_) ]]; return; fi
+  if [ "$plat" = roblox ]; then [ "${#v}" -ge 40 ]; return; fi
+  [ "${#v}" -ge 8 ]
+}
+rotate_finish() { # id url
+  local exp
+  set_state "$1" rotated "$(today)"
+  ask "New expiry date YYYY-MM-DD (blank = none): "; exp=$REPLY
+  if [ -z "$exp" ]; then set_state "$1" expires ""
+  elif valid_date "$exp"; then set_state "$1" expires "$exp"
+  else echo "not a date: expiry left unchanged"; fi
+  hist_add "$1" rotated; rm -f "$STATE/rotate-$1.json"
+  echo "Now revoke the OLD key${2:+ at $2}."
+}
+cmd_rotate() {
+  local id='' resume=0
+  while [ $# -gt 0 ]; do case $1 in --resume) resume=1 ;; -*) die "unknown option $1" ;; *) [ -z "$id" ] || die "usage: botctl rotate ID [--resume]"; id=$1 ;; esac; shift; done
+  [ -n "$id" ] || die "usage: botctl rotate ID [--resume]"
+  registry_load; need op; mind_guard "$id" || return 1
+  local e rot ref url kind plat old cur new vault item field sf="$STATE/rotate-$id.json"
+  e=$(registry_get "$id"); rot=$(ef "$e" rotate); ref=$(ef "$e" secret); url=$(ef "$e" rotate_url); kind=$(ef "$e" kind); plat=$(ef "$e" platform)
+  old=$(printf '%s' "$e" | jq -r '.old_dies_on_rotate // false')
+  case $rot in
+    none) echo "$id: rotation not needed (rotate is none)"; return 0 ;;
+    auto) auto_rotate_new_key "$kind" ;;
+  esac
+  if [ "$resume" = 1 ]; then
+    [ -f "$sf" ] || die "nothing to resume for $id"
+    SYNC_STATE=$sf; SYNC_ONLY_FAILED=1
+    if sync_one "$id"; then rotate_finish "$id" "$url"; else echo "Some targets still fail. Fix them, then run: botctl rotate $id --resume"; return 1; fi
+    return 0
+  fi
+  vault=$(ref_vault "$ref"); item=$(ref_item "$ref"); field=$(ref_field "$ref")
+  item_json "$vault" "$item" >/dev/null || die "no 1Password item $item in $vault"
+  if [ "$old" = true ]; then
+    echo "Heads up: making a new key for $id stops the old one at once, so there is no roll-back."
+    ask "Continue? [y/N] "; [[ $REPLY =~ ^[Yy] ]] || { echo "stopped, nothing changed"; return 1; }
+  fi
+  cur=$(op read "$ref" 2>/dev/null || true)
+  echo "Rotating $id."
+  if [ -n "$url" ]; then echo "Opening $url"; open "$url" >/dev/null 2>&1 || echo "(open it yourself: $url)"; fi
+  ask "Make a new key, copy it, then press Enter: "
+  new=$(pbpaste)
+  [ -n "$new" ] || die "the clipboard is empty: nothing changed"
+  [ "$new" != "$cur" ] || die "the clipboard still holds the current key: nothing changed"
+  shape_ok "$kind" "$plat" "$new" || die "the clipboard does not look like a $plat $kind (empty, several lines, or wrong start): nothing changed"
+  if [ -n "$(printf '%s' "$e" | jq -r '.probe.probe // empty')" ]; then
+    local prc=0; probe_run "$e" "$new" || prc=$?
+    [ "$prc" = 0 ] || die "the new key failed its check (probe_$([ "$prc" = 2 ] && echo timeout || echo failed)): nothing changed"
+    echo "ok   the new key passes its probe"
+  else echo "note: no probe is set for $id, so the new key was not verified"; fi
+  BOTCTL_V=$new BOTCTL_P=$cur op_set "$vault" "$item" "$field" 1 || die "could not save the new key in 1Password: nothing changed"
+  pbcopy </dev/null
+  echo "saved the new key in 1Password (the old one is in its \"previous\" field). Clipboard cleared; a clipboard manager or Universal Clipboard may still hold a copy."
+  mkdir -p "$STATE"
+  jq -n --arg id "$id" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg ub "$(printf '%s' "$e" | jq -r '(.used_by//[])|join("\n")')" \
+    '{id:$id,startedAt:$at,targets:($ub|split("\n")|map(select(.!=""))|map({target:.,ok:false}))}' > "$sf"
+  SYNC_STATE=$sf; SYNC_ONLY_FAILED=0
+  if sync_one "$id"; then rotate_finish "$id" "$url"; return 0; fi
+  if [ "$old" != true ]; then
+    ask "Some targets failed. Roll back to the previous key now? [y/N] "
+    if [[ $REPLY =~ ^[Yy] ]]; then
+      BOTCTL_V=$cur op_set "$vault" "$item" "$field" || die "roll-back failed: set the old key back in 1Password by hand (it is in the \"previous\" field)"
+      SYNC_STATE=''; sync_one "$id" || true
+      rm -f "$sf"; hist_add "$id" "rotation rolled back"; echo "rolled back"; return 1
+    fi
+  else echo "The old key is already dead: there is no roll-back."; fi
+  echo "Fix the failing targets, then run: botctl rotate $id --resume"
+  return 1
+}
+
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+cmd_install_daily() {
+  local plist="$HOME/Library/LaunchAgents/$LABEL.plist" uid; uid=$(id -u)
+  launchctl bootout "gui/$uid/$LABEL" >/dev/null 2>&1 || true
+  if [ "${1:-}" = --uninstall ]; then rm -f "$plist"; echo "removed $LABEL"; return 0; fi
+  local self envx='' p path='' b
+  self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  for b in op gh jq curl; do # launchd has no login PATH: put the folders of the tools it needs in the plist
+    p=$(command -v "$b" 2>/dev/null || true); [ -n "$p" ] || die "$b is not installed: the daily check needs it"
+    case ":$path:" in *":$(dirname "$p"):"*) ;; *) path+="${path:+:}$(dirname "$p")" ;; esac
+  done
+  path+=":/usr/bin:/bin"
+  local v; for v in BOTCTL_REGISTRY BOTCTL_VAULT BOTCTL_ACCOUNT_VAULT BOTCTL_SA_LABEL BOTCTL_STATE_DIR BOTCTL_MIND_URL BOTCTL_MIND_ID BOTCTL_MIND_LABEL BOTCTL_SOURCE; do
+    [ -z "${!v:-}" ] || envx+="<key>$v</key><string>$(xml "${!v}")</string>"
+  done
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$LABEL</string>
+<key>ProgramArguments</key><array><string>$(xml "$self")</string><string>check</string><string>--notify</string></array>
+<key>RunAtLoad</key><false/>
+<key>StartCalendarInterval</key><dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+<key>StandardOutPath</key><string>$(xml "$HOME")/Library/Logs/botctl-check.log</string>
+<key>StandardErrorPath</key><string>$(xml "$HOME")/Library/Logs/botctl-check.log</string>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>$(xml "$path")</string>$envx</dict>
+</dict></plist>
+EOF
+  launchctl bootstrap "gui/$uid" "$plist"
+  echo "installed $LABEL: botctl check --notify every day at 09:00 (log: ~/Library/Logs/botctl-check.log)"
+  echo "PATH in the job: $path. A Mac that is asleep at 09:00 runs it when it wakes."
+}
+
+usage() { sed -n '/^#   botctl/p' "${BASH_SOURCE[0]}" | sed 's/^# //'; }
+# shellcheck source=/dev/null
+source "$BOTCTL_DIR/botctl-account"; source "$BOTCTL_DIR/botctl-mind"; trap 'mind_push_touched || true' EXIT
+cmd=${1:-help}; [ $# -eq 0 ] || shift
+case $cmd in
+  doctor) cmd_doctor "$@" ;; list) cmd_list ;; add) cmd_add "$@" ;; new) cmd_new "$@" ;; finish) cmd_finish "$@" ;;
+  check) cmd_check "$@" ;; sync) cmd_sync "$@" ;; rotate) cmd_rotate "$@" ;; recover) cmd_recover "$@" ;;
+  install-daily) cmd_install_daily "$@" ;; pull) cmd_pull ;; import) cmd_import ;; confirm) cmd_confirm "$@" ;; help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
