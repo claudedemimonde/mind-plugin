@@ -1684,14 +1684,21 @@ cmd_launcher() {
       [ -f "$(repos_file)" ] || die "no repos are listed"
       awk -F"$TAB" -v r="$1" '$1 != r' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)"
       printf 'Removed %s\n' "$1" ;;
-    test) launcher_test ;;
-    *) die "usage: mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test" ;;
+    test) launcher_test "$@" ;;
+    *) die "usage: mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test [--mode bg|code-mode]" ;;
   esac
 }
 
 # Checks that a session started the way launchd starts it (a bare environment and the recorded PATH) finds gh, git and node,
 # and that `claude --bg` works there; the session it starts is stopped and removed at once.
+# FO7: `--mode code-mode` instead opens the no-op session in a Terminal window (the way a Code Mode launch does), with Code Mode on; the window is yours to close.
 launcher_test() {
+  _mode=bg
+  case ${1:-} in
+    '') ;;
+    --mode) case ${2:-} in bg|code-mode) _mode=$2 ;; *) die "usage: mind-checkin launcher test [--mode bg|code-mode]" ;; esac ;;
+    *) die "usage: mind-checkin launcher test [--mode bg|code-mode]" ;;
+  esac
   _c=$(rd "$dir/launcher-claude" | head -n 1)
   [ -n "$_c" ] && [ -x "$_c" ] || die "no recorded claude. Run: mind-checkin install --launcher"
   _lp=$(rd "$dir/launcher-path" | head -n 1)
@@ -1710,6 +1717,7 @@ launcher_test() {
     done < "$(repos_file)"
   fi
   if [ -z "$_rdir" ]; then _rdir=$HOME; _rname=; printf '!!  no readable launcher repo is listed; testing in %s instead (mind-checkin launcher add owner/name /path)\n' "$HOME"; fi
+  if [ "$_mode" = code-mode ]; then launcher_test_terminal "$_c" "$_lp" "$_rdir"; return 0; fi
   # To a file, not a pipe: a daemon that keeps the pipe open would hang the capture.
   init_tmp
   ( cd "$_rdir" && exec env -i HOME="$HOME" USER="${USER:-}" PATH="$_lp" "$_c" --bg --name "mind-launcher test" "Reply with the word ok and stop. Do not use any tools." ) > "$TMP/lt.out" 2>&1 </dev/null
@@ -1720,6 +1728,33 @@ launcher_test() {
   printf 'ok  claude --bg started session %s from a bare environment\n' "$_sid"
   "$_c" stop "$_sid" >/dev/null 2>&1 </dev/null || :
   "$_c" rm "$_sid" >/dev/null 2>&1 </dev/null || :
+  return 0
+}
+
+# launcher_test_terminal CLAUDE PATH DIR (FO7): the code-mode trial. Same shape as the launcher's own start_terminal: a one-shot .command script of fixed text, each value
+# single-quoted, run by `open -a Terminal` (MIND_LAUNCHER_OPEN overrides open, for tests); claude starts from a bare environment with Code Mode on.
+launcher_test_terminal() {
+  _sq() { _q1=$(printf '%s' "$1" | sed "s/'/'\\\\''/g"); printf "'%s'" "$_q1"; }
+  _sid=$(uuidgen 2>/dev/null </dev/null | tr 'A-Z' 'a-z')
+  [ -n "$_sid" ] || { printf '!!  uuidgen is missing; cannot start a Code Mode session.
+'; return 0; }
+  _ld="${MIND_LAUNCHER_CACHE:-$HOME/.cache/mind}/launch"
+  mkdir -p "$_ld" && chmod 700 "$_ld" 2>/dev/null
+  _cmd="$_ld/test-$$.command"
+  {
+    printf '%s\n' '#!/bin/sh' 'rm -f -- "$0"'
+    printf 'cd -- %s || exit 1\n' "$(_sq "$3")"
+    printf 'exec env -i HOME=%s USER=%s PATH=%s CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 %s --name %s --session-id %s %s\n' "$(_sq "$HOME")" "$(_sq "${USER:-}")" "$(_sq "$2")" "$(_sq "$1")" "$(_sq "mind-launcher test")" "$(_sq "$_sid")" "$(_sq "Reply with the word ok and stop. Do not use any tools.")"
+  } > "$_cmd" && chmod 700 "$_cmd" || { printf '!!  could not write the launch script.
+'; return 0; }
+  if "${MIND_LAUNCHER_OPEN:-/usr/bin/open}" -a Terminal "$_cmd" >/dev/null 2>&1 </dev/null; then
+    printf 'ok  opened a Terminal window running claude with Code Mode on (session %s); close the window when it has answered
+' "$_sid"
+  else
+    rm -f "$_cmd"
+    printf '!!  could not open a Terminal window. Is anyone logged in to this Mac?
+'
+  fi
   return 0
 }
 
