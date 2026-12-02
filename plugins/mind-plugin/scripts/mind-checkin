@@ -930,6 +930,19 @@ sock_key() {
   case $HK in ''|*[!0-9]*) HK=; return 1 ;; esac
   return 0
 }
+# WU2: MID = this computer's relay machine id (16 hex, ~/.config/mind/machine-id), created the way setup_header and mind-relay do; empty on any trouble.
+machine_id() {
+  MID=$(rd "$dir/machine-id" | head -n 1)
+  case $MID in ''|*[!0-9a-f]*) MID= ;; esac
+  [ ${#MID} -ne 16 ] || return 0
+  MID=
+  [ ! -d "$dir/machine-id" ] || return 1
+  _mn=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  case $_mn in ''|*[!0-9a-f]*) return 1 ;; esac
+  mkdir -p "$dir" && wr "$dir/machine-id" "$_mn" || return 1
+  [ "$(rd "$dir/machine-id" | head -n 1)" = "$_mn" ] || return 1
+  MID=$_mn
+}
 # Current session id: Claude Code session id, or Antigravity conversation id when running in agy.
 session_id() { sanitize "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"; }
 # Windows (Git Bash) and a Linux without nc have no relay: nothing can write into a session there.
@@ -1971,6 +1984,8 @@ cmd_watch() {
       break
     done < "$TMP/wb"
   fi
+  # WU2: the relay's own id, for grouping only. Not sent with no socket key (the not-live path: no relay can poll it).
+  if [ -n "$HK" ] && machine_id; then _body="$_body,\"relayId\":\"m$MID-$HK\""; fi
   _body="$_body}"
   hreq POST "$ORIGIN/api/v1/watches" "$(printf '%s' "$_body" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
   case $CODE in 2??) ;; *) watch_refused "$CODE" ;; esac
@@ -1979,24 +1994,31 @@ cmd_watch() {
   [ ${#wid} -le 64 ] || die "the server sent a watch id that cannot be used"
   # Set, then look (BT29): a target whose event already happened fired in this request. The answer is in this output, so nothing else
   # may wake the session for it: no W line, no relay (a W line here woke the session a second time, once its relay polled the id).
+  # WU1: record first, then speak. The W line, the sids line and the relay (or the not-live D line) come BEFORE any output, so a reader that
+  # stops early (`| head -1`) cuts the output and never the record. Only then is SIGPIPE ignored, for the printing alone: the relay is started
+  # before it, so it does not inherit the ignored signal.
   if [ "$wstate" = fired ]; then
-    printf 'watch %s: fired: %s\n' "$wid" "$(fired_text)"
+    trap '' PIPE
+    printf 'watch %s: fired: %s\n' "$wid" "$(fired_text)" 2>/dev/null || :
     return 0
   fi
-  printf 'watch %s: %s\n' "$wid" "${wstate:-open}"
+  _o1="watch $wid: ${wstate:-open}"
   # BT53 teaching: the server's nudge (a person holding 2 or more open one-shot time watches), printed as sent.
-  _nudge=$(jstr nudge | tr -d '\000-\037\177'); [ -z "$_nudge" ] || printf '%s\n' "$_nudge"
-  [ -n "$(jstr taskId)" ] || printf 'no task: if this wake is lost, the Mind can only show it on Build.\n'
+  _on=$(jstr nudge | tr -d '\000-\037\177')
+  _o2=
+  [ -n "$(jstr taskId)" ] || _o2='no task: if this wake is lost, the Mind can only show it on Build.'
   _wait="$dir/bin/mind-checkin wait $wid"
   [ -z "$repeat" ] || _wait="$_wait --after 0"
   if [ -z "$HK" ]; then
     if [ -n "$wsid" ] && [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
       mkdir -p "$dir/sessions" 2>/dev/null || true
       grep -Eq "^W [0-9]+ $wid\$" "$dir/sessions/$wsid.watches" 2>/dev/null || printf 'W %s %s\n' "$(now)" "$wid" >> "$dir/sessions/$wsid.watches" 2>/dev/null || true
-      printf 'relay: not live — Antigravity session (no messaging socket). Run in the background (0 tokens): %s\n' "$_wait"
+      _o3="relay: not live — Antigravity session (no messaging socket). Run in the background (0 tokens): $_wait"
     else
-      printf 'relay: not live — no messaging socket here (cloud, -p or headless), so nothing can wake this session. Run in the background: %s\n' "$_wait"
+      _o3="relay: not live — no messaging socket here (cloud, -p or headless), so nothing can wake this session. Run in the background: $_wait"
     fi
+    trap '' PIPE
+    watch_say "$_o1" "$_on" "$_o2" "$_o3"
     return 0
   fi
   [ -n "$wsid" ] || wsid=w$HK
@@ -2012,17 +2034,23 @@ cmd_watch() {
   printf '{"session_id":"%s","tool_name":"mind-checkin-watch","tool_input":{}}' "$wsid" | MIND_CHECKIN_DIR="$dir" sh "$here/mind-checkin-hook.sh" watch
   _i=0
   while [ "$_i" -lt 5 ] && [ ! -s "$dir/relays/$HK.polled-at" ]; do sleep 1; _i=$((_i + 1)); done
+  _o4=
   if [ "$(cmd_here)" = live ]; then
-    printf 'relay: live\nThis wakes the top-level session. In a subagent, run %s in the background.\n' "$_wait"
+    _o3="relay: live
+This wakes the top-level session. In a subagent, run $_wait in the background."
   else
     # The session is told to wait in the background, which wakes it when the watch fires. Close the id for the relay at once (D), so a
     # relay that comes up later (the Stop hook starts one, a paused one is let through) never wakes the session a second time for it.
     # A repeating watch is left open for the relay: it takes the watch up once it is live, and until then the background wait wakes the session.
     [ -n "$repeat" ] || printf 'D %s\n' "$wid" >> "$dir/relays/$HK.watches"
-    printf 'relay: not live — run: %s\n' "$_wait"
-    [ -z "$repeat" ] || printf 'When it prints a tick, run it again with that tick'"'"'s seq after --after, so a tick that lands while you are busy is not lost.\n'
+    _o3="relay: not live — run: $_wait"
+    [ -z "$repeat" ] || _o4="When it prints a tick, run it again with that tick's seq after --after, so a tick that lands while you are busy is not lost."
   fi
+  trap '' PIPE
+  watch_say "$_o1" "$_on" "$_o2" "$_o3" "$_o4"
 }
+# WU1: print the non-empty lines of a watch's answer; a closed reader (SIGPIPE ignored by now) is not an error.
+watch_say() { for _l in "$@"; do [ -z "$_l" ] || printf '%s\n' "$_l" 2>/dev/null || return 0; done; }
 
 cmd_unwatch() {
   need_id "${1:-}"
@@ -2033,7 +2061,8 @@ cmd_unwatch() {
   wsid=$(session_id)
   if [ -n "$wsid" ] && [ -f "$dir/sessions/$wsid.watches" ]; then printf 'D %s\n' "$1" >> "$dir/sessions/$wsid.watches"; fi
   if sock_key && [ -f "$dir/relays/$HK.watches" ]; then printf 'D %s\n' "$1" >> "$dir/relays/$HK.watches"; fi
-  printf 'watch %s: removed\n' "$1"
+  trap '' PIPE # WU1: the record is written; a closed reader may cut the output
+  printf 'watch %s: removed\n' "$1" 2>/dev/null || :
 }
 
 # `watches`: this session's open watches, each read from the Mind.
