@@ -138,7 +138,7 @@ fi
 if [ "$mode" = mind-tool ]; then
   # The tools whose input schema has `session: SESSION_ARG`. mcp/src/test/sessionHookDrift.test.ts fails when this list or the matcher in
   # hooks.json differs from the MCP registrations.
-  MIND_SESSION_TOOLS="add_criterion add_mockup attach_decision_writeup comment_on_criterion edit_criterion propose_criterion_change propose_system_change propose_tree_change raise_decision report report_criterion_progress reveal_decision session_eta set_criterion_position set_required_roles submit_spec wait_for_decisions withdraw_decision withdraw_proposal"
+  MIND_SESSION_TOOLS="add_criterion add_mockup attach_decision_writeup comment_on_criterion edit_criterion propose_criterion_change propose_system_change propose_tree_change raise_decision remove_criterion report report_criterion_progress reveal_decision session_eta set_criterion_position set_required_roles submit_spec wait_for_decisions withdraw_decision withdraw_proposal"
   input=$(head -c 262145) || exit 0
   [ "$(printf '%s' "$input" | wc -c)" -le 262144 ] || exit 0 # over 256 KB
   # The scanner: depth-1 members of a JSON object, string-aware. load(s) splits s into the byte array C once (a substr per byte is
