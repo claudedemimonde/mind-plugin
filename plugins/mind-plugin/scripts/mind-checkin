@@ -1837,7 +1837,25 @@ install_launcher() { # $1 = --url's value, if any
     lc_bootout_gone "$LABEL"
     lc_bootstrap "$_pf" || die "launchctl could not load $_pf"
   fi
-  printf 'Launcher installed: %s\nclaude: %s\nNext: mind-checkin launcher add owner/name /path/to/checkout (for each repo), then mind-checkin launcher test.\nFirst, open claude once in each repo folder and accept the trust prompt.\n' "$_pf" "$_cl"
+  printf 'Launcher installed: %s\nclaude: %s\nNext: mind-checkin launcher add owner/name /path/to/checkout (for each repo), then mind-checkin launcher test.\n' "$_pf" "$_cl"
+  launcher_trust_line
+}
+# Names the launcher repo folders Claude Code has not trusted yet (~/.claude.json projects[path].hasTrustDialogAccepted).
+# Nothing when all are trusted. Without node, or with no repos listed yet, the old general line.
+launcher_trust_line() {
+  _tp=
+  if [ -s "$(repos_file)" ]; then
+    # shellcheck disable=SC2046
+    set -- $(awk -F'\t' 'NF >= 2 && $2 != "" && $2 !~ /[[:space:]]/ { print $2 }' "$(repos_file)")
+    if command -v node >/dev/null 2>&1; then
+      if _tp=$(node -e 'let t={};try{t=JSON.parse(require("fs").readFileSync(require("path").join(require("os").homedir(),".claude.json"),"utf8")).projects||{}}catch(e){}
+console.log(process.argv.slice(1).filter(p=>!(t&&t[p]&&t[p].hasTrustDialogAccepted===true)).join(", "))' "$@" 2>/dev/null); then
+        [ "$#" -gt 0 ] && [ -z "$_tp" ] && return 0
+      else _tp=; fi
+    fi
+  fi
+  if [ -n "$_tp" ]; then printf 'Open claude once in these folders and accept the trust prompt: %s.\n' "$_tp"
+  else printf 'First, open claude once in each repo folder and accept the trust prompt.\n'; fi
 }
 
 # ---------------------------------------------------------------- watches (BT27-BT37)
