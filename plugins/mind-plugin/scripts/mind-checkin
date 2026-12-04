@@ -18,13 +18,16 @@
 #   mind-checkin send SESSION                run by mind-checkin-hook.sh, detached
 #   mind-checkin hello-send SESSION          BS2/BS3: run by the hook, detached: the session says hello to the Minds that know its repo
 #   mind-checkin self-update                 PU7: run by the hook, detached, at most once a minute: install a newer plugin copy's scripts, no restart
+#   mind-checkin self-update V SHA256        LU13: run by mind-launcher on the Mind's U line: fetch the plugin marketplace, check the five files against SHA256, install them (keeps .prev copies)
+#   mind-checkin self-update --rollback      LU14: put the .prev copies back
 #   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
 #   mind-checkin watch time every:30m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
 #   mind-checkin unwatch ID | watches | wait ID [--max D] [--after SEQ]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background);
 #                                              BT53: --after SEQ also returns on a repeating watch's next tick (its seq above SEQ), at once on a missed one
 #   mind-checkin token ORIGIN [launcher]     run by mind-relay (BT16) and mind-launcher (FS7): prints an access token, refreshing it when needed
-#   mind-checkin install --launcher [--url ORIGIN]   Mac only (FS6-FS7): sign in for mind:launcher and start the launchd agent
+#   mind-checkin install --launcher [--url ORIGIN] [--no-auto-update]   Mac only (FS6-FS7): sign in for mind:launcher and start the launchd agent
+#                                              (LU12: --no-auto-update sets MIND_LAUNCHER_NO_UPDATE=1 in the agent, so the launcher never applies a U line)
 #   mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test   the repos a "Fix in a new session" press may use
 #   mind-checkin login --launcher / logout --launcher / status   cover the launcher sign-in too
 #
@@ -508,6 +511,171 @@ cmd_self_update() {
   wr "$dir/gen-refreshed" "$_after"
   lock_release
   return 0
+}
+
+# ---------------------------------------------------------------- self-update of the launcher files (LU13, LU14)
+
+# mind-checkin self-update V SHA256 | --rollback. V and SHA256 are the Mind's U line (LU11), each checked here again. The installed, already trusted
+# code does every check; nothing fetched runs before the hash matches. Exit: 0 installed (or already installed), 3 try again soon (the mirror may lag main,
+# or the hook holds its lock), 1 any other failure (the Mind sends a new U after 6 hours), 2 bad arguments. One log line per step, never an output body.
+SU_FILES="mind-checkin mind-checkin-settings.awk mind-relay mind-launcher mind-checkin-hook.sh" # LU10's order; the hook last
+su_log() { printf '%s mind-checkin self-update: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+su_fail() { su_log "$*"; exit 1; }
+su_sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+# su_release DIR: the LU10 release hash of the five files in DIR (empty when one is missing).
+su_release() {
+  for _f in $SU_FILES; do [ -f "$1/$_f" ] || return 0; done
+  for _f in $SU_FILES; do printf '%s  %s\n' "$(su_sha < "$1/$_f")" "$_f"; done | su_sha
+}
+# su_run SECS CMD ARG...: CMD in its own process group (set -m), output in $TMP/su.out, at most SECS seconds; then the whole group is killed (git forks ssh).
+# Sets SU_RC (124 = timed out). The exit code goes through a file, as in mind-launcher: a finished child nobody has waited for still answers kill -0.
+su_run() {
+  _sec=$1; shift
+  rm -f "$TMP/su.rc"
+  set -m 2>/dev/null
+  case $- in
+    *m*)
+      ( "$@" > "$TMP/su.out" 2>&1 < /dev/null; printf '%s' "$?" > "$TMP/su.rc.tmp" && mv "$TMP/su.rc.tmp" "$TMP/su.rc" ) &
+      _jp=$!
+      set +m ;;
+    *) # no job control (dash without a tty): setsid makes the child its own group leader, so $! is the group id
+      if command -v setsid >/dev/null 2>&1; then
+        setsid sh -c '"$@" > "$0/su.out" 2>&1 < /dev/null; printf "%s" "$?" > "$0/su.rc.tmp" && mv "$0/su.rc.tmp" "$0/su.rc"' "$TMP" "$@" &
+      else
+        ( "$@" > "$TMP/su.out" 2>&1 < /dev/null; printf '%s' "$?" > "$TMP/su.rc.tmp" && mv "$TMP/su.rc.tmp" "$TMP/su.rc" ) &
+      fi
+      _jp=$! ;;
+  esac
+  _i=0
+  while [ ! -f "$TMP/su.rc" ]; do
+    if [ "$_i" -ge $((_sec * 5)) ]; then
+      kill -TERM -"$_jp" 2>/dev/null; kill -TERM "$_jp" 2>/dev/null; sleep 1 # -PID, not -- -PID: dash's kill takes no --
+      kill -KILL -"$_jp" 2>/dev/null; kill -KILL "$_jp" 2>/dev/null
+      wait "$_jp" 2>/dev/null
+      SU_RC=124; return 0
+    fi
+    sleep 0.2; _i=$((_i + 1))
+  done
+  wait "$_jp" 2>/dev/null
+  SU_RC=$(rd "$TMP/su.rc"); case $SU_RC in ''|*[!0-9]*) SU_RC=1 ;; esac
+}
+# su_pick: the marketplace, from the fixed allow-list (name -> repo), by which one installed_plugins.json holds mind-plugin@<name> for AND has a checkout
+# whose origin is that repo. Never from the wire. Sets SU_MKT_DIR.
+su_pick() {
+  SU_MKT_DIR=
+  for _n in project-mind mind; do
+    case $_n in project-mind) _want=claudedemimonde/project-mind ;; *) _want=claudedemimonde/mind-plugin ;; esac
+    for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+      [ -n "$_c" ] && [ -f "$_c/plugins/installed_plugins.json" ] && [ -d "$_c/plugins/marketplaces/$_n" ] || continue
+      grep -q "\"mind-plugin@$_n\"" "$_c/plugins/installed_plugins.json" 2>/dev/null || continue
+      [ "$(repo_of_url "$(git -C "$_c/plugins/marketplaces/$_n" config --get remote.origin.url 2>/dev/null </dev/null)")" = "$_want" ] || continue
+      SU_MKT_DIR=$_c/plugins/marketplaces/$_n; return 0
+    done
+  done
+  return 1
+}
+# su_lock: the plugin hook's own lock (bin/.plugin-lock), taken the same way, so a session-start copy and this never write the files together.
+su_lock() {
+  _l="$dir/bin/.plugin-lock"
+  if mkdir "$_l" 2>/dev/null; then HELD_LOCK=$_l; return 0; fi
+  if [ -n "$(find "$_l" -maxdepth 0 -mmin +1 2>/dev/null)" ] && mkdir "$_l.take" 2>/dev/null; then
+    if [ -n "$(find "$_l" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rm -rf "$_l"; mkdir "$_l" 2>/dev/null && HELD_LOCK=$_l; fi
+    rmdir "$_l.take" 2>/dev/null
+  fi
+  [ -n "$HELD_LOCK" ]
+}
+# su_put SRCDIR SUFFIX FILE...: copy each SRCDIR/FILE+SUFFIX over $dir/bin/FILE (tmp + mv: a running sh keeps reading the old file). Fails on the first one that does.
+su_put() {
+  _sd=$1; _sx=$2; shift 2
+  for _f in "$@"; do
+    cp "$_sd/$_f$_sx" "$dir/bin/$_f.tmp.$$" && chmod 755 "$dir/bin/$_f.tmp.$$" && mv -f "$dir/bin/$_f.tmp.$$" "$dir/bin/$_f" || { rm -f "$dir/bin/$_f.tmp.$$"; return 1; }
+  done
+}
+# su_back: put every .prev copy back. The .plugin-gen is left as it is on purpose: the session hook copies a plugin only when its gen is newer, so
+# it never copies the bad release (same gen) over the restored files; a newer release still installs.
+su_back() {
+  _nb=0
+  for _f in $SU_FILES; do
+    [ -f "$dir/bin/$_f.prev" ] || continue
+    su_put "$dir/bin" .prev "$_f" || return 1
+    _nb=$((_nb + 1))
+  done
+  [ "$_nb" -gt 0 ]
+}
+
+# su_rollback also writes bin/.launcher-rolled-back = the release hash it took out, so self-update never installs that release again (the Mind
+# re-sends the same U every 6 hours while this Mac is below the latest); the next release (another hash) installs and clears it.
+su_rollback() {
+  init_tmp
+  su_lock || { su_log "the hook holds its lock; not rolling back now"; exit 3; }
+  _out=$(su_release "$dir/bin")
+  su_back || su_fail "no previous files to put back"
+  printf '%s\n' "$_out" > "$dir/bin/.launcher-rolled-back.tmp.$$" && mv -f "$dir/bin/.launcher-rolled-back.tmp.$$" "$dir/bin/.launcher-rolled-back" || rm -f "$dir/bin/.launcher-rolled-back.tmp.$$"
+  lock_release
+  su_log "put the previous files back"
+  exit 0
+}
+
+su_release_install() {
+  _v=$1; _sha=$2
+  case $_v in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;; *) printf 'mind-checkin: self-update needs a version 1-9999\n' >&2; exit 2 ;; esac
+  case $_sha in ????????????????????????????????????????????????????????????????) ;; *) printf 'mind-checkin: self-update needs a 64-character hash\n' >&2; exit 2 ;; esac
+  case $_sha in *[!0-9a-f]*) printf 'mind-checkin: self-update needs a lower-case hex hash\n' >&2; exit 2 ;; esac
+  _rb=; [ ! -f "$dir/bin/.launcher-rolled-back" ] || read -r _rb _ < "$dir/bin/.launcher-rolled-back" || :
+  if [ "$_rb" = "$_sha" ]; then su_log "release v$_v was rolled back on this Mac; waiting for a newer one"; exit 1; fi
+  init_tmp
+  GIT_TERMINAL_PROMPT=0; GIT_SSH_COMMAND='ssh -oBatchMode=yes -oConnectTimeout=20'
+  export GIT_TERMINAL_PROMPT GIT_SSH_COMMAND
+  _cap=$(num "${MIND_SELF_UPDATE_CAP:-}"); [ "$_cap" -gt 0 ] || _cap=120
+  [ -d "$dir/bin" ] || su_fail "no installed files in $dir/bin"
+  su_pick || su_fail "no allow-listed marketplace holds mind-plugin here"
+  su_log "marketplace checkout found (release v$_v)"
+  su_run "$_cap" git -C "$SU_MKT_DIR" fetch --quiet origin
+  [ "$SU_RC" -eq 0 ] || su_fail "git fetch failed ($SU_RC)"
+  su_log "fetched"
+  mkdir -p "$TMP/rel" || su_fail "cannot make a temporary folder"
+  # Each file as its raw blob (git cat-file): no archive to unpack before the hash, no .gitattributes conversion, a symlink reads as its target text.
+  su_run "$_cap" sh -c 'for f in $3 .files-gen; do git -C "$1" cat-file blob "origin/HEAD:plugins/mind-plugin/scripts/$f" > "$2/$f" || exit 1; done' _ "$SU_MKT_DIR" "$TMP/rel" "$SU_FILES"
+  [ "$SU_RC" -eq 0 ] || su_fail "cannot read the release files from origin/HEAD ($SU_RC)"
+  _src=$TMP/rel
+  _got=$(su_release "$_src")
+  if [ "$_got" != "$_sha" ]; then su_log "the fetched files do not match the announced release (the mirror may lag); nothing copied"; exit 3; fi
+  su_log "hash matches"
+  _fg=; read -r _fg _ < "$_src/.files-gen" 2>/dev/null || :
+  case $_fg in ''|*[!0-9]*) su_fail "the release has no .files-gen" ;; esac
+  _gl=; read -r _gl < "$_src/.files-gen" || : # .files-gen is outside the hash: only digits and spaces go into .plugin-gen
+  case $_gl in *[!0-9\ ]*) su_fail "the release's .files-gen is not numbers; nothing copied" ;; esac
+  for _f in mind-checkin mind-relay mind-launcher mind-checkin-hook.sh; do
+    sh -n "$_src/$_f" 2>/dev/null || su_fail "$_f does not parse; nothing copied"
+  done
+  su_run 20 env -i PATH="$PATH" HOME="$HOME" sh "$_src/mind-launcher" --selfcheck
+  [ "$SU_RC" -eq 0 ] && [ "$(head -n 1 "$TMP/su.out")" = "$_v" ] || su_fail "the new launcher failed its selfcheck; nothing copied"
+  su_log "syntax and selfcheck ok"
+  if [ "$(su_release "$dir/bin")" = "$_sha" ]; then su_log "already installed"; exit 0; fi
+  su_lock || { su_log "the hook holds its lock; trying again soon"; exit 3; }
+  _ig=; read -r _ig _ < "$dir/bin/.plugin-gen" 2>/dev/null || :
+  case $_ig in ''|*[!0-9]*) ;; *) [ "$_fg" -ge "$_ig" ] || su_fail "the release is older than what is installed; nothing copied" ;; esac
+  find "$dir/bin" -maxdepth 1 -name '*.tmp.*' -mmin +1 -exec rm -f {} + 2>/dev/null
+  for _f in $SU_FILES; do
+    [ -f "$dir/bin/$_f" ] || continue
+    cp -p "$dir/bin/$_f" "$dir/bin/$_f.prev.tmp.$$" && mv -f "$dir/bin/$_f.prev.tmp.$$" "$dir/bin/$_f.prev" || { rm -f "$dir/bin/$_f.prev.tmp.$$"; su_fail "cannot keep the previous $_f; nothing copied"; }
+  done
+  su_log "previous files kept"
+  # shellcheck disable=SC2086
+  if ! su_put "$_src" "" $SU_FILES; then su_back; su_fail "cannot install the files; put the previous ones back"; fi
+  printf '%s\n' "$_gl" > "$dir/bin/.plugin-gen.tmp.$$" && mv -f "$dir/bin/.plugin-gen.tmp.$$" "$dir/bin/.plugin-gen" || { rm -f "$dir/bin/.plugin-gen.tmp.$$"; su_back; su_fail "cannot write .plugin-gen; put the previous files back"; }
+  rm -f "$dir/bin/.plugin-fail" "$dir/bin/.launcher-rolled-back" # a new release may be rolled back again
+  lock_release
+  su_log "installed release v$_v"
+  exit 0
+}
+
+cmd_self_update_args() {
+  case $# in
+    1) [ "$1" = --rollback ] || { printf 'usage: mind-checkin self-update [V SHA256 | --rollback]\n' >&2; exit 2; }; su_rollback ;;
+    2) su_release_install "$1" "$2" ;;
+    *) printf 'usage: mind-checkin self-update [V SHA256 | --rollback]\n' >&2; exit 2 ;;
+  esac
 }
 
 # ---------------------------------------------------------------- login / logout / status
@@ -1540,10 +1708,11 @@ edit_settings() {
 }
 
 cmd_install() {
-  want_launcher=; lurl=
+  want_launcher=; lurl=; no_auto=
   while [ $# -gt 0 ]; do
     case $1 in
       --launcher) want_launcher=1; shift ;;
+      --no-auto-update) no_auto=1; shift ;;
       --url) [ $# -ge 2 ] || die "--url needs a value"; lurl=$2; shift 2 ;;
       *) die "unknown option $1" ;;
     esac
@@ -1557,7 +1726,8 @@ cmd_install() {
     wr "$dir/bin/.plugin-gen" connect-line
   fi
   chmod 755 "$dir/bin/mind-checkin" "$dir/bin/$MARKER" "$dir/bin/mind-relay" "$dir/bin/mind-launcher" 2>/dev/null
-  if [ -n "$want_launcher" ]; then install_launcher "$lurl"; return 0; fi
+  [ -z "$no_auto" ] || [ -n "$want_launcher" ] || die "--no-auto-update goes with --launcher"
+  if [ -n "$want_launcher" ]; then install_launcher "$lurl" "$no_auto"; return 0; fi
   edit_settings install
   # A re-run forgives a version the relay paused for not answering two wakes.
   rm -f "$dir"/relays/*.misses 2>/dev/null
@@ -1775,7 +1945,7 @@ launcher_status() {
   if [ "$_pa" -gt 0 ] && [ $(( $(now) - _pa )) -le 120 ]; then printf 'ok  launcher: polled the Mind %s\n' "$(ago "$_pa")"; else printf '!!  launcher: has not polled in the last 2 minutes (see ~/.cache/mind/launcher.log)\n'; fi
 }
 
-install_launcher() { # $1 = --url's value, if any
+install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (LU12)
   if [ -z "${MIND_LAUNCHER_NO_LAUNCHCTL:-}" ] && [ "$(uname -s 2>/dev/null)" != Darwin ]; then die "the launcher runs on a Mac (it uses launchd). Nothing was installed."; fi
   [ -f "$dir/bin/mind-launcher" ] || die "mind-launcher was not found next to mind-checkin. Run the connect line again."
   _cl=$(command -v claude 2>/dev/null)
@@ -1828,6 +1998,7 @@ install_launcher() { # $1 = --url's value, if any
     printf '  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key><string>%s</string>\n    <key>MIND_LAUNCHER_CLAUDE</key><string>%s</string>\n' "$(xml_esc "$_lpath")" "$(xml_esc "$_cl")"
     printf '    <key>MIND_URL</key><string>%s</string>\n' "$(xml_esc "$_lorigin")"
     if [ "$dir" != "$HOME/.config/mind" ]; then printf '    <key>MIND_CHECKIN_DIR</key><string>%s</string>\n' "$(xml_esc "$dir")"; fi
+    if [ -n "${2:-}" ]; then printf '    <key>MIND_LAUNCHER_NO_UPDATE</key><string>1</string>\n'; fi
     printf '  </dict>\n'
     printf '  <key>RunAtLoad</key><true/>\n  <key>KeepAlive</key><true/>\n  <key>AbandonProcessGroup</key><true/>\n'
     printf '  <key>StandardOutPath</key><string>%s</string>\n  <key>StandardErrorPath</key><string>%s</string>\n' "$(xml_esc "$HOME/.cache/mind/launcher.log")" "$(xml_esc "$HOME/.cache/mind/launcher.log")"
@@ -1838,6 +2009,7 @@ install_launcher() { # $1 = --url's value, if any
     lc_bootstrap "$_pf" || die "launchctl could not load $_pf"
   fi
   printf 'Launcher installed: %s\nclaude: %s\nNext: mind-checkin launcher add owner/name /path/to/checkout (for each repo), then mind-checkin launcher test.\n' "$_pf" "$_cl"
+  [ -z "${2:-}" ] || printf 'The launcher will not update itself (--no-auto-update). Update it with: mind-checkin install --launcher\n'
   launcher_trust_line
 }
 # Names the launcher repo folders Claude Code has not trusted yet (~/.claude.json projects[path].hasTrustDialogAccepted).
@@ -2277,7 +2449,7 @@ cmd=${1:-}
 case $cmd in
   send) cmd_send "$@"; exit 0 ;;
   hello-send) cmd_hello_send "$@"; exit 0 ;;
-  self-update) cmd_self_update; exit 0 ;;
+  self-update) if [ $# -eq 0 ]; then cmd_self_update; exit 0; fi; cmd_self_update_args "$@" ;;
   hello) cmd_hello "$@" ;;
   token) cmd_token "$@"; exit $? ;;
   login) cmd_login "$@" ;;
@@ -2293,5 +2465,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin install [--launcher] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | watch KIND TARGET | unwatch ID | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin install [--launcher [--no-auto-update]] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID | watches | wait ID\n' >&2; exit 2 ;;
 esac

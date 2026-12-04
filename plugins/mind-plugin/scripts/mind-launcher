@@ -46,6 +46,13 @@
 #    it is never logged, never sent back, never put in env or a command line of its own. With a key, one fixed sentence tells the session to call the
 #    Mind MCP tool report_fix_result once. A line with no key (version 7) gets the old prompt. The hand-back prompt also names the Mind's origin
 #    (checked by origin_ok), as the to-do prompt does.
+#  - LU11/LU12: at version 9 the poll says `update` in `can` (not with MIND_LAUNCHER_NO_UPDATE=1, the kill switch in the plist), and the Mind may answer one more line,
+#    `U <v> <sha256>` (v 1-9999, sha 64 lower-case hex), at most once per 6 hours. It is read before the id check (a U line has none). Only a checked v above
+#    LAUNCHER_V and a checked sha ever reach a command: they are the two arguments of `mind-checkin self-update`, run in the background, one at a time, with no
+#    inherited trap. That command (the installed, already trusted code) fetches, hashes the five files against the sha, and only then copies anything; this
+#    script never fetches or runs fetched code. The restart still happens only at LU6's quiet points. A bad or old U line is logged and ignored (not bad-launch).
+#    `--selfcheck` prints LAUNCHER_V and exits 0 without touching anything (mind-checkin runs it on the new file before installing it).
+#    LU14: three exits within CRASH_WINDOW seconds of start in a row roll the files back once (`mind-checkin self-update --rollback`).
 #  - The repo is looked up in ~/.config/mind/launcher-repos (written by the person); a repo not in it is `no-repo`.
 #  - The token never appears in a process argument (curl reads it from stdin).
 #  - claude's own output is never sent to the Mind: only the session id (checked) and a fixed error code.
@@ -59,8 +66,10 @@ TAB=$(printf '\t')
 NL='
 '
 # LU1: this launcher's own version, sent in every poll as `v`. The Mind keeps `LAUNCHER_MIN_V` (shared/src/fixLaunch.ts) and sends no line to a Mac below it.
-# Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
-LAUNCHER_V=8
+# Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4; v9 = `update`, LU12); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
+LAUNCHER_V=9
+# LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
+[ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
 # compares at its two quiet points and exits 0 on a change; launchd's KeepAlive starts the new file. An unreadable file reads as '' = never exits.
 selfsum() { cksum < "$0" 2>/dev/null; }
@@ -70,6 +79,7 @@ restart_if_changed() {
   [ -n "$SELF0" ] && [ -n "$_now" ] && [ "$_now" != "$SELF0" ] || return 0
   wait # SJ8: a focus line still running in the background (10 s at most) answers before this launcher goes
   log "launcher file changed; restarting"
+  : > "$cache/launcher.planned" # LU14: a planned exit never counts toward a crash loop
   exit 0
 }
 MIN_CLAUDE="2.1.327"
@@ -88,7 +98,7 @@ mkdir -p "$cache/launch-locks" "$dir" 2>/dev/null
 T=$(mktemp -d "${TMPDIR:-/tmp}/mind-launcher.XXXXXX") || exit 1
 BODYF="$T/body" # the file `api` writes the answer to; a background focus line sets its own, so it never clobbers the poll's
 trap 'rm -rf "$T"' EXIT
-trap 'exit 0' HUP INT TERM
+trap ': > "$cache/launcher.planned"; exit 0' HUP INT TERM # LU14: a planned exit never counts toward a crash loop
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 rd() { cat "$1" 2>/dev/null; }
@@ -131,6 +141,7 @@ sid_ok() { case $1 in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
 num_ok() { case $1 in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9][0-9]) return 0 ;; esac; return 1; }
 specid_ok() { case $1 in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac; [ ${#1} -le 64 ]; }
 n4_ok() { case $1 in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) return 0 ;; esac; return 1; }
+sha_ok() { case $1 in ????????????????????????????????????????????????????????????????) ;; *) return 1 ;; esac; case $1 in *[!0-9a-f]*) return 1 ;; esac; return 0; } # LU11: the release hash, 64 lower-case hex
 origin_ok() { case $1 in ''|*[!A-Za-z0-9:/._-]*) return 1 ;; esac; [ ${#1} -le 200 ]; }
 uuid_ok() { case $1 in ????????-????-????-????-????????????) ;; *) return 1 ;; esac; case $1 in *[!0-9a-f-]*) return 1 ;; esac; return 0; }
 num6_ok() { case $1 in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9]|[1-9][0-9][0-9][0-9][0-9][0-9]) return 0 ;; esac; return 1; }
@@ -273,6 +284,79 @@ post_result() { # post_result ID OK [SESSIONID SESSIONNAME | ERROR]
   api "$ORIGIN/api/v1/launcher/$1/result" "$_b" 15
 }
 fail_launch() { log "launch $1: $2"; post_result "$1" false "$2"; }
+
+# ---------------------------------------------------------------- self-update (LU12, LU14)
+
+SU_STAMP="$cache/self-update.stamp" # the epoch the last self-update started
+SU_PID="$cache/self-update.pid"
+SU_RETRY="$cache/self-update.retry" # "<v> <sha> <tries> <due epoch>": a release the mirror did not have yet (mind-checkin exit 3)
+SU_RETRY_SECS=$(num "${MIND_LAUNCHER_UPDATE_RETRY:-}" 900)
+SU_MAX_TRIES=8
+CRASH_WINDOW=$(num "${MIND_LAUNCHER_CRASH_WINDOW:-}" 90) # 60 s of life plus launchd's 10 s restart throttle and some slack
+
+# update_start V SHA TRIES: `mind-checkin self-update V SHA` in the background, at most one at a time. Only the checked integer and 64-hex reach it.
+# The subshell drops this script's traps (its EXIT trap would delete this script's temp folder). Exit 3 = the fetch worked but the mirror's files hash
+# differently (it may lag main): try again in 15 minutes, at most 8 times. Any other result clears the retry; the Mind sends a new U after 6 hours.
+update_start() {
+  _up=$(rd "$SU_PID" | head -n 1)
+  _us=$(num "$(rd "$SU_STAMP" | head -n 1)" 0)
+  # A pid counts only while its stamp is under 10 minutes old (fetch 120 s + read 120 s + selfcheck 20 s at most): a stale pid file whose number
+  # another process reused would otherwise block every later update.
+  case $_up in ''|*[!0-9]*) ;; *) if [ $(($(date +%s) - _us)) -lt 600 ] && kill -0 "$_up" 2>/dev/null; then log "self-update: one is already running"; return 0; fi ;; esac
+  date +%s > "$SU_STAMP"
+  log "self-update: starting for v$1"
+  (
+    trap - EXIT HUP INT TERM
+    sh "$here/mind-checkin" self-update "$1" "$2" </dev/null
+    _src=$?
+    if [ "$_src" -eq 3 ] && [ "$3" -lt "$SU_MAX_TRIES" ]; then
+      printf '%s %s %s %s\n' "$1" "$2" $(($3 + 1)) $(($(date +%s) + SU_RETRY_SECS)) > "$SU_RETRY.tmp.$$" && mv -f "$SU_RETRY.tmp.$$" "$SU_RETRY"
+    else
+      rm -f "$SU_RETRY"
+    fi
+  ) &
+  printf '%s\n' "$!" > "$SU_PID"
+}
+
+# update_retry_due: start the stored retry when it is due (and still above this version). Checked once per loop, beside the restart check.
+update_retry_due() {
+  [ -z "${MIND_LAUNCHER_NO_UPDATE:-}" ] && [ -s "$SU_RETRY" ] || return 0
+  _rv=; _rs=; _rt=; _rd=
+  read -r _rv _rs _rt _rd < "$SU_RETRY" || :
+  if n4_ok "$_rv" && sha_ok "$_rs" && [ "$_rv" -gt "$LAUNCHER_V" ]; then :; else rm -f "$SU_RETRY"; return 0; fi
+  [ "$(date +%s)" -ge "$(num "$_rd" 0)" ] || return 0
+  update_start "$_rv" "$_rs" "$(num "$_rt" 0)"
+}
+
+# handle_update V SHA: a `U` line. Never a take, never bad-launch: a line that fails a check is logged and dropped.
+handle_update() {
+  if [ -n "${MIND_LAUNCHER_NO_UPDATE:-}" ]; then log "update line ignored (MIND_LAUNCHER_NO_UPDATE)"; return 0; fi
+  if [ "$#" -ne 3 ] || ! n4_ok "$2" || ! sha_ok "$3"; then log "dropped a bad update line"; return 0; fi
+  if [ "$2" -le "$LAUNCHER_V" ]; then log "update line for v$2 ignored (this is v$LAUNCHER_V)"; return 0; fi
+  update_start "$2" "$3" 0
+}
+
+# crash_check (LU14): this start is the Nth in a row within CRASH_WINDOW seconds of the last (a planned exit resets the count). At the 4th (3 quick
+# exits) the previous files come back, once: mind-checkin writes .prev copies when it installs; the marker is removed by the next install.
+crash_check() {
+  _cf="$cache/launcher.starts"; _t0=0; _cn=0
+  [ ! -f "$_cf" ] || read -r _t0 _cn < "$_cf" || :
+  _t0=$(num "$_t0" 0); _cn=$(num "$_cn" 0); _cnow=$(date +%s)
+  if [ -f "$cache/launcher.planned" ]; then _cn=0; rm -f "$cache/launcher.planned"
+  elif [ $((_cnow - _t0)) -le "$CRASH_WINDOW" ]; then _cn=$((_cn + 1))
+  else _cn=0; fi
+  printf '%s %s\n' "$_cnow" "$_cn" > "$_cf"
+  [ "$_cn" -ge 3 ] || return 0
+  [ -f "$here/mind-launcher.prev" ] && [ ! -f "$here/.launcher-rolled-back" ] || return 0
+  log "launcher exited within ${CRASH_WINDOW}s of its start $_cn times in a row; rolling back to the previous files"
+  if sh "$here/mind-checkin" self-update --rollback </dev/null; then
+    [ -e "$here/.launcher-rolled-back" ] || : > "$here/.launcher-rolled-back" # mind-checkin writes it with the release hash it took out
+    printf '%s 0\n' "$_cnow" > "$_cf"
+    : > "$cache/launcher.planned"
+    exit 0
+  fi
+  log "rollback failed"
+}
 
 # ---------------------------------------------------------------- one launch (FS7)
 
@@ -430,6 +514,7 @@ handle_line() { # handle_line "<line>"
   set -- $1
   IFS=" $TAB$NL" # not $(printf ...): command substitution drops the trailing newline, which broke every later `for $(repos_list)`
   set +f
+  if [ "${1:-}" = U ]; then handle_update "$@"; return 0; fi # LU12: read before the id check (a U line has no id)
   case ${1:-} in L|B|T|F) ;; *) log "dropped a line with no usable id"; return 0 ;; esac
   [ "$#" -ge 2 ] && id_ok "$2" || { log "dropped a line with no usable id"; return 0; }
   # SJ8: a focus line runs in the background (own answer file, no stdin), so a slow one never delays the lines behind it.
@@ -713,6 +798,7 @@ handle_focus() {
 # ---------------------------------------------------------------- loop
 
 bo=0
+crash_check
 while :; do
   trim_log
   if ! find_origin; then
@@ -726,7 +812,9 @@ while :; do
     sleep 60; continue ;; esac
   repos=
   for _r in $(repos_list); do repos="${repos:+$repos,}${q}${_r}${q}"; done
-  body="{${q}machine${q}:${q}$mid${q},${q}name${q}:${q}$mname${q},${q}repos${q}:[$repos],${q}can${q}:[${q}build${q},${q}build-title${q},${q}todo${q},${q}focus${q},${q}mode${q},${q}result${q}],${q}v${q}:$LAUNCHER_V}"
+  cans="${q}build${q},${q}build-title${q},${q}todo${q},${q}focus${q},${q}mode${q},${q}result${q}"
+  [ -n "${MIND_LAUNCHER_NO_UPDATE:-}" ] || cans="$cans,${q}update${q}" # LU12: the kill switch takes `update` out, so the Mind shows the manual line
+  body="{${q}machine${q}:${q}$mid${q},${q}name${q}:${q}$mname${q},${q}repos${q}:[$repos],${q}can${q}:[$cans],${q}v${q}:$LAUNCHER_V}"
   api "$ORIGIN/api/v1/launcher/poll?wait=$WAIT" "$body" $((WAIT + 8))
   if [ "$CODE" != 200 ]; then
     log "poll answered HTTP $CODE"
@@ -743,6 +831,7 @@ while :; do
     [ -n "$line" ] || continue
     handle_line "$line"
   done < "$T/lines"
+  update_retry_due # LU12
   restart_if_changed # LU6: after every line is done (never between take and post_result)
   [ -z "$ONCE" ] || { wait; exit 0; } # --once: let the background focus lines finish
   # A poll that came back at once is not a long poll: do not spin.
