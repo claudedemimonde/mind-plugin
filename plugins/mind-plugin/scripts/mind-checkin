@@ -1822,7 +1822,7 @@ launcher_add() {
   [ "$(printf '%s' "$_got" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$_r" | tr 'A-Z' 'a-z')" ] || die "the origin of $_p is $_got, not $_r"
   mkdir -p "$dir" || die "cannot write to $dir"
   _f=$(repos_file)
-  { [ ! -f "$_f" ] || awk -F"$TAB" -v r="$_r" '$1 != r' "$_f"; printf '%s\t%s\n' "$_r" "$_top"; } > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"
+  { [ ! -f "$_f" ] || awk -F"$TAB" -v r="$_r" 'tolower($1) != tolower(r)' "$_f"; printf '%s\t%s\n' "$_r" "$_top"; } > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"
   printf 'Added %s -> %s\n' "$_r" "$_top"
 }
 
@@ -1841,7 +1841,7 @@ cmd_launcher() {
       [ -n "${1:-}" ] || die "give owner/name"
       repo_name_ok "$1" || die "the repo must look like owner/name"
       [ -f "$(repos_file)" ] || die "no repos are listed"
-      awk -F"$TAB" -v r="$1" '$1 != r' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)"
+      awk -F"$TAB" -v r="$1" 'tolower($1) != tolower(r)' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)"
       printf 'Removed %s\n' "$1" ;;
     test) launcher_test "$@" ;;
     *) die "usage: mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test [--mode bg|code-mode]" ;;

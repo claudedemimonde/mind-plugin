@@ -487,7 +487,7 @@ handle_build() {
   fi
   repo=$2; spec=$3; n=$4
   take "$lid" || { log "launch $lid: take lost"; return 0; }
-  rpath=$(awk -F"$TAB" -v r="$repo" '$1 == r { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
+  rpath=$(awk -F"$TAB" -v r="$repo" 'tolower($1) == tolower(r) { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
   case $rpath in /*) ;; *) rpath= ;; esac
   if [ -z "$rpath" ] || [ ! -d "$rpath" ]; then fail_launch "$lid" no-repo; return 0; fi
   # One start per PRD attempt per 6 hours (M3).
@@ -532,7 +532,7 @@ handle_todo() {
   fi
   repo=$2; mindid=$3; num=$4; n=$5; alarm=$6
   take "$lid" || { log "launch $lid: take lost"; return 0; }
-  rpath=$(awk -F"$TAB" -v r="$repo" '$1 == r { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
+  rpath=$(awk -F"$TAB" -v r="$repo" 'tolower($1) == tolower(r) { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
   case $rpath in /*) ;; *) rpath= ;; esac
   if [ -z "$rpath" ] || [ ! -d "$rpath" ]; then fail_launch "$lid" no-repo; return 0; fi
   # One start per to-do per 6 hours (R2: keyed on the Mind and the to-do number).
@@ -630,7 +630,7 @@ handle_line() { # handle_line "<line>"
   fi
   repo=$3; n=$4; kind=$5
   take "$lid" || { log "launch $lid: take lost"; return 0; }
-  rpath=$(awk -F"$TAB" -v r="$repo" '$1 == r { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
+  rpath=$(awk -F"$TAB" -v r="$repo" 'tolower($1) == tolower(r) { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
   case $rpath in /*) ;; *) rpath= ;; esac
   if [ -z "$rpath" ] || [ ! -d "$rpath" ]; then fail_launch "$lid" no-repo; return 0; fi
   # 2. One start per PR per 6 hours.
