@@ -527,25 +527,14 @@ su_release() {
   for _f in $SU_FILES; do [ -f "$1/$_f" ] || return 0; done
   for _f in $SU_FILES; do printf '%s  %s\n' "$(su_sha < "$1/$_f")" "$_f"; done | su_sha
 }
-# su_run SECS CMD ARG...: CMD in its own process group (set -m), output in $TMP/su.out, at most SECS seconds; then the whole group is killed (git forks ssh).
+# su_run SECS CMD ARG...: CMD as the leader of its own process group, output in $TMP/su.out, at most SECS seconds; then the whole group is killed (git forks ssh).
+# The group comes from perl's setpgrp, not from `set -m`: job control needs a tty, and a launchd agent has none (dash: "can't access tty"). perl ships on macOS and Linux; setsid does not on macOS.
 # Sets SU_RC (124 = timed out). The exit code goes through a file, as in mind-launcher: a finished child nobody has waited for still answers kill -0.
 su_run() {
   _sec=$1; shift
   rm -f "$TMP/su.rc"
-  set -m 2>/dev/null
-  case $- in
-    *m*)
-      ( "$@" > "$TMP/su.out" 2>&1 < /dev/null; printf '%s' "$?" > "$TMP/su.rc.tmp" && mv "$TMP/su.rc.tmp" "$TMP/su.rc" ) &
-      _jp=$!
-      set +m ;;
-    *) # no job control (dash without a tty): setsid makes the child its own group leader, so $! is the group id
-      if command -v setsid >/dev/null 2>&1; then
-        setsid sh -c '"$@" > "$0/su.out" 2>&1 < /dev/null; printf "%s" "$?" > "$0/su.rc.tmp" && mv "$0/su.rc.tmp" "$0/su.rc"' "$TMP" "$@" &
-      else
-        ( "$@" > "$TMP/su.out" 2>&1 < /dev/null; printf '%s' "$?" > "$TMP/su.rc.tmp" && mv "$TMP/su.rc.tmp" "$TMP/su.rc" ) &
-      fi
-      _jp=$! ;;
-  esac
+  SU_RCF=$TMP/su.rc perl -e 'setpgrp(0, 0); my $r = system(@ARGV); $r = $r == -1 ? 127 : ($r & 127) ? 128 + ($r & 127) : $r >> 8; open(F, ">", "$ENV{SU_RCF}.tmp") or exit 1; print F $r; close F; rename("$ENV{SU_RCF}.tmp", $ENV{SU_RCF}); exit 0' "$@" > "$TMP/su.out" 2>&1 < /dev/null &
+  _jp=$!
   _i=0
   while [ ! -f "$TMP/su.rc" ]; do
     if [ "$_i" -ge $((_sec * 5)) ]; then
