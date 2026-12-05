@@ -29,7 +29,7 @@
 #    socket in the environment (cloud, -p, headless) it exits at once.
 #  - A notice (BT19-BT21) is server-written text too, quoted the same way. The relay ACKS it the moment it receives it and keeps it in a
 #    local `pending` file (mode 600), so a notice it holds back never comes back on a poll. It posts from that file: a batch of
-#    only plain notices waits up to 3 minutes for company; an urgent notice or any message posts at once and carries the waiting
+#    only plain notices waits up to 10 minutes for company; an urgent notice or any message posts at once and carries the waiting
 #    notices with it. Notice-only turns are capped at 6 an hour (2 of them kept for urgent ones) and 40 a day. A line whose ref
 #    is in the `own` file of a session on this socket is the session's own report and is dropped, and acked.
 #  - Job results (BT23): the hook writes `J <epoch> <jobId>...` group lines to sessions/<id>.jobs; the relay appends `D <jobId>` when an id has
@@ -80,7 +80,7 @@ SCOPE=mind:relay
 num() { case $1 in ''|*[!0-9]*) printf '%s' "$2" ;; *) printf '%s' "$1" ;; esac; }
 POLL_WAIT=$(num "${MIND_RELAY_WAIT:-}" 50)
 COALESCE=$(num "${MIND_RELAY_COALESCE:-}" 10)
-NOTICE_HOLD=$(num "${MIND_RELAY_NOTICE_HOLD:-}" 180)
+NOTICE_HOLD=$(num "${MIND_RELAY_NOTICE_HOLD:-}" 600)
 # Notice-only turns: per hour (of which plain ones may use all but 2) and per day. The contract, not a knob.
 CAP_HOUR=6
 CAP_PLAIN=4
@@ -994,7 +994,7 @@ build_notice_text() {
 forget_pending() { # ids just posted
   awk -F"$TAB" -v ids=" $1 " 'index(ids, " " $2 " ") == 0' "$pendingf" > "$pendingf.tmp.$$" 2>/dev/null && mv -f "$pendingf.tmp.$$" "$pendingf"
 }
-# Seconds until the held notices are due (0 = now): an urgent one is due at once, else 3 minutes after the oldest arrived. Prints nothing when none are held.
+# Seconds until the held notices are due (0 = now): an urgent one is due at once, else 10 minutes after the oldest arrived. Prints nothing when none are held.
 notice_wait() {
   [ -s "$pendingf" ] || return 0
   awk -F"$TAB" -v now="$(date +%s)" -v hold="$NOTICE_HOLD" '
@@ -1603,7 +1603,7 @@ while :; do
   pending_expire
   # WR3: watches this relay delivered (wake settled) are reported before anything else, also when nothing is left to poll.
   report_delivered
-  # Held notices that are due (3 minutes old, or urgent) go out before anything else.
+  # Held notices that are due (10 minutes old, or urgent) go out before anything else.
   post_due_notices
   # BT23: held job results that are due go out, and the open job ids to poll come out of the same pass.
   jobs_flush
