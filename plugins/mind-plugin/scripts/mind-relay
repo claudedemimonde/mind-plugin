@@ -98,6 +98,7 @@ WAKE_WAIT=$(num "${MIND_RELAY_WAKE_WAIT:-}" 600)
 BACKOFF_MIN=$(num "${MIND_RELAY_BACKOFF_MIN:-}" 5)
 BACKOFF_MAX=$(num "${MIND_RELAY_BACKOFF_MAX:-}" 300)
 JOB_RETIRE=$(num "${MIND_RELAY_JOB_RETIRE:-}" 604800)
+AGENTS_EVERY=$(num "${MIND_RELAY_AGENTS_EVERY:-}" 600)
 TICK=$(num "${MIND_RELAY_TICK:-}" 5)
 [ "$TICK" -ge 1 ] || TICK=1
 
@@ -148,6 +149,8 @@ wpostedf="$dir/relays/$key.wposted"
 wsettlef="$dir/relays/$key.wsettle"
 wpacef="$dir/relays/$key.wpace"
 jbundlef="$dir/relays/$key.jbundle"
+agentsatf="$dir/relays/$key.agents-at"
+agentsnf="$dir/relays/$key.agents-nudged"
 heldf="$dir/relays/$key.held"
 personf="$dir/relays/$key.person-at"
 lastpostf="$dir/relays/$key.last-post"
@@ -665,6 +668,7 @@ parse_body() {
   : > "$T/jden"
   : > "$T/jred"
   : > "$T/jset"
+  : > "$T/jsilent"
   : > "$T/wres"
   : > "$T/wden"
   : > "$T/wtick"
@@ -680,6 +684,15 @@ parse_body() {
         [ ${#_a} -le 64 ] || continue
         case $_b in
           denied) printf '%s\n' "$_a" >> "$T/jden" ;;
+          open)
+            # SK3: J id open [silentMin silentAt]: the job's runner is alive but its session has written nothing for silentMin minutes since silentAt (ISO).
+            # Without the two fields (or with fields that do not read) the job is just open.
+            _d=$(printf '%s' "$_d" | tr -d '\r')
+            case $_c in ''|*[!0-9]*) continue ;; esac
+            case $_d in ''|*[!0-9A-Za-z:.+-]*) continue ;; esac
+            [ ${#_c} -le 6 ] && [ ${#_d} -le 40 ] || continue
+            printf '%s\t%s\t%s\n' "$_a" "$_c" "$_d" >> "$T/jsilent"
+            ;;
           pr-settled) printf '%s\n' "$_a" >> "$T/jset" ;;
           pr-red)
             # JO6: J id pr-red PR# prUrl "checks" nudgeAt. Only the PR number, the check names and the nudgeAt are used; all else is ignored.
@@ -1018,6 +1031,61 @@ post_due_notices() {
   return 0
 }
 
+# ---------------------------------------------------------------- background agents (SK6)
+# The Stop hook writes sessions/<id>.agents (line 1 the session's subagents dir, line 2 the epoch it first saw an unfinished agent) for each session with
+# agents that are not finished. Every AGENTS_EVERY seconds (10 minutes), off the loop's own pass and with stat only, each such agent whose transcript has
+# not been written for 30 minutes (90 when its last line is a tool call that has no result yet: a long build or wait) is named to the session in one turn.
+# Ignored: a finished agent, one whose worktree was cleanly removed, a transcript over 6 hours old or older than the batch (a leftover of an earlier run).
+# At most 2 nudges per agent, 1 hour apart; they count as notice turns (caps_ok) and never go while paused. A marker with nothing left to watch is removed.
+agents_check() {
+  [ -z "$paused" ] || return 0
+  [ -f "$sidsf" ] || return 0
+  _an=$(date +%s)
+  [ $((_an - $(fnum "$agentsatf"))) -ge "$AGENTS_EVERY" ] || return 0
+  wr "$agentsatf" "$_an"
+  while read -r _sid; do
+    case $_sid in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+    _mf="$dir/sessions/$_sid.agents"
+    [ -f "$_mf" ] || continue
+    _sd=; _since=
+    { read -r _sd; read -r _since; } < "$_mf"
+    case $_sd in "$HOME"/.claude/projects/*/subagents) ;; *) rm -f "$_mf"; continue ;; esac
+    case $_sd in *..*|*[!A-Za-z0-9_./-]*) rm -f "$_mf"; continue ;; esac
+    case $_since in ''|*[!0-9]*) _since=$_an ;; esac
+    _any=
+    for _meta in "$_sd"/agent-*.meta.json; do
+      [ -f "$_meta" ] || continue
+      grep -Eq '"(finished|worktreeCleanlyRemoved)" *: *true' "$_meta" 2>/dev/null && continue
+      _aid=${_meta##*/agent-}; _aid=${_aid%.meta.json}
+      case $_aid in ''|*[!A-Za-z0-9_-]*) continue ;; esac
+      [ ${#_aid} -le 64 ] || continue
+      _tr="$_sd/agent-$_aid.jsonl"
+      [ -f "$_tr" ] || continue
+      _mt=$(stat -c %Y "$_tr" 2>/dev/null || stat -f %m "$_tr" 2>/dev/null)
+      case $_mt in ''|*[!0-9]*) continue ;; esac
+      _age=$(( (_an - _mt) / 60 ))
+      [ "$_age" -lt 360 ] && [ "$_mt" -ge $((_since - 1800)) ] || continue
+      _any=1
+      _lim=30
+      tail -n 1 "$_tr" 2>/dev/null | grep -Eq '"type" *: *"tool_use"' && _lim=90
+      [ "$_age" -ge "$_lim" ] || continue
+      _cn=0; _cl=0
+      _rec=$(awk -F"$TAB" -v id="$_aid" '$1 == id { print $2, $3; exit }' "$agentsnf" 2>/dev/null)
+      [ -z "$_rec" ] || { _cn=${_rec% *}; _cl=${_rec#* }; }
+      case $_cn in ''|*[!0-9]*) _cn=0 ;; esac
+      case $_cl in ''|*[!0-9]*) _cl=0 ;; esac
+      [ "$_cn" -lt 2 ] && [ $((_an - _cl)) -ge 3600 ] || continue
+      caps_ok 0 || { rm -f "$agentsatf"; return 0; }
+      _ds=$(sed -n -E 's/.*"description" *: *"(([^"\\]|\\.)*)".*/\1/p' "$_meta" | head -n 1 | tr -d '\000-\037\177`\\"' | cut -c1-80)
+      if ! post_line "Mind nudge $PREAMBLE:\\nYour background agent \`$_aid\` ($(jesc "$_ds")) has written nothing for $_age min. Check it (read its output, or SendMessage it); if it is dead, stop it (TaskStop) and restart the work. Small and reversible: do it, do not ask."; then fail || exit 0; return 0; fi
+      printf '%s %s\n' "$(date +%s)" 0 >> "$postsf"
+      tail -n 100 "$postsf" > "$postsf.tmp.$$" 2>/dev/null && mv -f "$postsf.tmp.$$" "$postsf"
+      { awk -F"$TAB" -v id="$_aid" '$1 != id' "$agentsnf" 2>/dev/null; printf '%s\t%s\t%s\n' "$_aid" "$((_cn + 1))" "$(date +%s)"; } | tail -n 200 > "$agentsnf.tmp.$$" && mv -f "$agentsnf.tmp.$$" "$agentsnf"
+    done
+    [ -n "$_any" ] || rm -f "$_mf"
+  done < "$sidsf"
+}
+
 # ---------------------------------------------------------------- job results (BT23)
 # The session is idle while the Stop hook's stamp (idle-at) is not older than the last tool call's (busy-at): the same rule mark_posted uses.
 session_idle() {
@@ -1224,6 +1292,20 @@ jobs_nudge() { # id pr checks nudgeAt
   job_posted
   printf 'T %s\n' "$_nk" >> "$dir/sessions/$_ns.jobs"
 }
+# SK3: one turn for a silent job, per (id, silentAt), through the same cap and key file as jobs_nudge. The session that holds the id in a J line
+# (and has not closed it) is the one that asked for the job. Returns 1 when it could not post, 2 when there is nothing to post.
+jobs_silent() { # id silentMin silentAt
+  _ns=$(awk -v id="$1" '$2 == "J" { for (i = 4; i <= NF; i++) if ($i == id) { print $1; exit } }' "$T/jstream")
+  case $_ns in ''|@|*[!A-Za-z0-9_-]*) return 2 ;; esac
+  _nk="$1@$3"
+  grep -qxF -- "T $_nk" "$dir/sessions/$_ns.jobs" 2>/dev/null && return 2
+  grep -qxF -- "D $1" "$dir/sessions/$_ns.jobs" 2>/dev/null && return 2
+  [ -z "$paused" ] || return 1
+  job_caps_ok || return 1
+  if ! post_line "Mind nudge $PREAMBLE:\\nJob \`$1\` has written nothing for $2 min (its runner is alive). Check it with get_job. If it is stuck, cancel_job and request_work again: the work so far is on the branch mind/job-$1. Small and reversible: do it, do not ask."; then fail || exit 0; return 1; fi
+  job_posted
+  printf 'T %s\n' "$_nk" >> "$dir/sessions/$_ns.jobs"
+}
 jobs_retire() { # sid ids...
   _rs=$1; shift
   [ -z "$paused" ] || return 1
@@ -1270,6 +1352,11 @@ take_jobs() {
   if [ -s "$T/jset" ]; then
     while read -r _i; do jobs_close_settled "$_i"; done < "$T/jset"
     JPROG=1
+  fi
+  if [ -s "$T/jsilent" ]; then
+    while IFS=$TAB read -r _si _sm _sa; do
+      jobs_silent "$_si" "$_sm" "$_sa" && JPROG=1 || :
+    done < "$T/jsilent"
   fi
   if [ -s "$T/jred" ]; then
     while IFS=$TAB read -r _ri _rp _rc _rn; do
@@ -1605,6 +1692,7 @@ while :; do
   report_delivered
   # Held notices that are due (10 minutes old, or urgent) go out before anything else.
   post_due_notices
+  agents_check
   # BT23: held job results that are due go out, and the open job ids to poll come out of the same pass.
   jobs_flush
   watches_flush

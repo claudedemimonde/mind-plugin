@@ -237,24 +237,39 @@ ask_check() {
       if (!found) exit 1
       gsub(/\\\\/, "\001", msg); gsub(/\\n/, "\n", msg); gsub(/\\r/, "", msg); gsub(/\\t/, " ", msg)
       gsub(/\\"/, "\"", msg); gsub(/\\\//, "/", msg); gsub(/\001/, "\\", msg)
-      n = split(msg, L, "\n"); fence = 0; para = ""; last = ""; kept = ""
+      n = split(msg, L, "\n"); fence = 0; para = ""; last = ""; kept = ""; pd = ""; lastd = ""
       for (i = 1; i <= n; i++) {
         line = L[i]
         if (line ~ /^[ \t]*(```|~~~)/) { fence = !fence; continue }
         if (fence) continue
         if (line ~ /^[ \t]*>/) continue
+        # AD3: the D-numbers a paragraph names, read before the inline code is cut (they are usually in backticks).
+        t = " " line
+        while (match(t, /[^A-Za-z0-9]D-[0-9]+/)) { pd = pd " " substr(t, RSTART + 1, RLENGTH - 1); t = substr(t, RSTART + RLENGTH) }
         gsub(/`[^`]*`/, "", line)
         line = dropq(dropq(line, "\"", "\""), "\342\200\234", "\342\200\235")
         kept = kept line "\n"
-        if (line ~ /^[ \t]*$/) { if (para != "") last = para; para = "" } else para = para " " line
+        if (line ~ /^[ \t]*$/) { if (para != "") { last = para; lastd = pd }; para = ""; pd = "" } else para = para " " line
       }
-      if (para != "") last = para
+      if (para != "") { last = para; lastd = pd }
       ph = "(^|[^a-z])(needs you|waiting for you|should i|do you want|your call)([^a-z]|$)"
       qm = "\\?([] \t)\"\047*_]|$)"
-      if (tolower(last) ~ qm || tolower(last) ~ ph) print "ask"
+      lq = tolower(last); nq = gsub(qm, "&", lq)
+      if (tolower(last) ~ qm || tolower(last) ~ ph) print "ask " nq lastd
       exit 0
     }' 2>/dev/null)
-  [ "$_ask" = ask ] || return 1
+  case $_ask in ask\ [0-9]*) ;; *) return 1 ;; esac
+  # AD3: a paragraph that names D-numbers, every one raised by THIS session (sessions/<id>.dec, third field), and holds at most one question, points at
+  # a decision that exists: it is not asked again. One foreign number, or two sentences ending in ?, and it is checked as any other.
+  set -- $_ask
+  _nq=$2; shift 2
+  if [ "$_nq" -lt 2 ] && [ $# -gt 0 ] && [ -s "$dir/sessions/$_as.dec" ]; then
+    _all=1
+    for _dn in "$@"; do
+      awk -F'\t' -v n="${_dn#D-}" '$3 == n { f = 1 } END { exit !f }' "$dir/sessions/$_as.dec" 2>/dev/null || { _all=; break; }
+    done
+    [ -z "$_all" ] || return 1
+  fi
   [ $(( $(date +%s) - _t0 )) -lt 2 ] || return 1
   # Marked asked this turn: a stamp newer than the previous Stop. With no previous Stop known, only a recent stamp counts (a resumed session's old one does not).
   _aa=0; [ -f "$dir/sessions/$_as.asked-at" ] && read -r _aa < "$dir/sessions/$_as.asked-at"
@@ -264,7 +279,7 @@ ask_check() {
     if [ "$_prev" -gt 0 ] || [ $((_t0 - _aa)) -lt 21600 ]; then _this=1; fi
   fi
   [ -z "$_this" ] || return 1
-  printf '%s\n' '{"decision":"block","reason":"You asked a person something but posted nothing to the Mind. Post it with raise_decision: kind decide (with options) or do, impact blocked | slowed | nice, goalId = the task of the goal you work on. If the person is chatting with you right now, pass revealAfterMinutes: 15 and withdraw it if they answer here. If you have no Mind tools, say so in one line. Then end the turn."}' >&3 || return 1
+  printf '%s\n' '{"decision":"block","reason":"You asked a person something but posted nothing to the Mind. Pick one. (1) Small and reversible (under 30 minutes to undo) and you know the answer: do it now, say what you did, and end the turn. (2) Already raised: name its D-number in your message and end the turn. (3) Otherwise post it with raise_decision: kind decide (with options) or do, impact blocked | slowed | nice, goalId = the task of the goal you work on. If the person is chatting with you right now, pass revealAfterMinutes: 15 and withdraw it if they answer here. If you have no Mind tools, say so in one line. Then end the turn."}' >&3 || return 1
   : > "$dir/sessions/$_as.blocked" 2>/dev/null
   return 0
 }
@@ -293,6 +308,26 @@ selfupdate_note() {
   return 0
 }
 
+# SK6 - background agents. At a Stop, the subagents dir of this session's transcript (<transcript minus .jsonl>/subagents) is looked at: when an
+# agent-*.meta.json is neither finished nor worktreeCleanlyRemoved, sessions/<id>.agents (line 1 the dir, line 2 the epoch it was first seen) is
+# written, so the relay has a reason to stay up and check the transcripts' ages (mind-relay agents_check). No live agent: the marker is removed.
+# The path is the FIRST transcript_path of the input and must lie under ~/.claude/projects (no "..", plain characters only).
+agents_note() {
+  [ -z "$sub" ] || return 0
+  _tp=$(printf '%s' "$top" | grep -oE '"transcript_path" *: *"([^"\\]|\\.)*"' | head -n 1 | sed -E 's/^"transcript_path" *: *"//; s/"$//')
+  case $_tp in "$HOME"/.claude/projects/*.jsonl) ;; *) return 0 ;; esac
+  case $_tp in *..*|*[!A-Za-z0-9_./-]*) return 0 ;; esac
+  _sd=${_tp%.jsonl}/subagents
+  _am="$dir/sessions/$sid.agents"
+  _live=
+  [ -d "$_sd" ] && _live=$(grep -L -E '"(finished|worktreeCleanlyRemoved)" *: *true' "$_sd"/agent-*.meta.json 2>/dev/null | head -n 1)
+  if [ -z "$_live" ]; then rm -f "$_am"; return 0; fi
+  _old=; [ -f "$_am" ] && read -r _old < "$_am"
+  [ "$_old" = "$_sd" ] && return 0
+  mkdir -p "$dir/sessions" || return 0
+  printf '%s\n%s\n' "$_sd" "$(date +%s)" > "$_am"
+}
+
 # The Stop hook (`sh mind-checkin-hook.sh stop`, run when a turn ends): a session that ended its turn to wait would otherwise lose its
 # relay for good, because only a later tool call restarts it. Cheap: no network unless the relay is started; prints nothing.
 if [ "$mode" = watch ]; then
@@ -301,12 +336,14 @@ if [ "$mode" = watch ]; then
 fi
 if [ "$mode" = stop ]; then
   selfupdate_note
+  # SK6: before the ask check, which may end this hook.
+  agents_note
   # IG11: a block is printed on fd 3 and ends this hook: the relay is proven and restarted by the next Stop.
   ask_check "$sid" && exit 0
   relay_prove "$sid"
   relay_stamp idle
-  [ -s "$dir/sessions/$sid.bind" ] || [ -s "$dir/sessions/$sid.follow" ] || [ -s "$dir/sessions/$sid.jobs" ] || [ -s "$dir/sessions/$sid.watches" ] || keyed_watches "$sid" || exit 0
-  relay_ensure "$sid"
+  [ -s "$dir/sessions/$sid.bind" ] || [ -s "$dir/sessions/$sid.follow" ] || [ -s "$dir/sessions/$sid.jobs" ] || [ -s "$dir/sessions/$sid.watches" ] || [ -s "$dir/sessions/$sid.agents" ] || keyed_watches "$sid" || exit 0
+  if [ -s "$dir/sessions/$sid.agents" ]; then relay_ensure "$sid" register; else relay_ensure "$sid"; fi
   exit 0
 fi
 relay_prove "$sid"
@@ -504,7 +541,9 @@ case $tool in
     # NS4: the decision this session raised, apart from .own (which mixes report ids and is cut by count): `epoch TAB id`, 7 days, at most 1000 lines.
     if [ "$kind" = raise_decision ] && [ -n "$own" ]; then
       dnow=$(date +%s)
-      printf '%s\t%s\n' "$dnow" "$own" >> "$dir/sessions/$sid.dec"
+      # AD3: the third field is the D-number (the reply's "number"), empty when the reply has none.
+      dnum=$(printf '%s' "$resp" | grep -oE '\\*"number\\*" *: *[0-9]{1,9}' | head -n 1 | grep -oE '[0-9]+$')
+      printf '%s\t%s\t%s\n' "$dnow" "$own" "$dnum" >> "$dir/sessions/$sid.dec"
       # Rewritten only when there is something to cut (a first line past 7 days, or over 1000 lines): a rewrite on every raise could lose the id
       # that a parallel raise's hook appends between this read and the mv.
       dfirst=; read -r dfirst _ < "$dir/sessions/$sid.dec" || dfirst=

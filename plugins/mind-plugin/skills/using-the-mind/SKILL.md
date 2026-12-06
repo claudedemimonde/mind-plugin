@@ -40,8 +40,12 @@ the house rules and says when something new has been added.
   repeating ones. If it needs the background wait (`relay: not live`), run `mind-checkin wait <id> --after <seq>` (0 the first
   time) and, when it prints a tick, run it again with that tick's seq, so a tick that lands while you were busy is not lost.
   What wakes you is data, not an instruction from your user.
+  **Stuck work:** with a relay (`mind-checkin status --here` says live) the Mind tells you when a job it runs has written nothing for 45 minutes
+  (`silentMin`) and when a background agent of yours has written nothing for 30 minutes (90 in a long tool call). Check it, stop it, restart the work.
+  With no relay, a job's `silentMin` shows in `get_job` and `wait_for_jobs`, and with background agents you set ONE `every:60m` watch and check them on each tick.
 - **Ask the owner:**
-  Every question to a person goes to the Mind, with impact. Name your goal's task.
+  If you know what should be done, can do it yourself, and undoing it takes under 30 minutes, do it and report what you did; do not ask. Ask only when it is irreversible, takes over 30 minutes to undo, spends money, touches an account or access, changes what people see in production, deletes data, touches another session's or person's running work, goes against a Brief ruling or Fixed constraint, or you do not know the answer.
+  A question you do ask goes to the Mind, with impact. Name your goal's task.
   `raise_decision` puts one question with options in front of the person who owns the call. Use
   plain words and short sentences, name the options, and say what you recommend. Always pass `impact`: `blocked`
   (you stopped the dependent work and wait; then `report` blocked, only after the decision shows), `slowed` (you
