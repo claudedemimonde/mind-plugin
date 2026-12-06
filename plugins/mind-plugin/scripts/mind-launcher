@@ -73,7 +73,7 @@ NL='
 '
 # LU1: this launcher's own version, sent in every poll as `v`. The Mind keeps `LAUNCHER_MIN_V` (shared/src/fixLaunch.ts) and sends no line to a Mac below it.
 # Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4; v9 = `update`, LU12; v10 = `investigate`, IV8; v11 = `fixtodo`, FA7; v12 = FA13/FA16 todo guide, per-attempt lock and sweep); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
-LAUNCHER_V=12
+LAUNCHER_V=13
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
@@ -627,7 +627,7 @@ sweep_todo_locks() {
     [ -z "$_sx" ] && repo_ok "$_sr" && num6_ok "$_sn" && attempt_ok "$_sa" || continue
     _sm=${_lf##*/}
     case $_sm in "iv_"*"_${_sn}_${_sa}") _sm=${_sm#iv_}; _sm=${_sm%"_${_sn}_${_sa}"}; uuid_ok "$_sm" || continue ;; *) continue ;; esac
-    _rp=$(awk -F"$TAB" -v r="$_sr" 'tolower($1) == tolower(r) { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
+    _rp=$(awk -F"$TAB" -v r="$_sr" '$1 == r { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
     case $_rp in /*) ;; *) _rp= ;; esac
     if [ -n "$_rp" ] && [ -d "$_rp" ] && [ -e "$_rp/.claude/worktrees/mind-investigate-$_sn-$_sa" ]; then
       git -C "$_rp" worktree remove "$_rp/.claude/worktrees/mind-investigate-$_sn-$_sa" >/dev/null 2>&1 </dev/null
