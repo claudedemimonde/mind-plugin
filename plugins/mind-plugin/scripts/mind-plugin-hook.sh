@@ -28,9 +28,12 @@
 #   - `prompt` (WR6, UserPromptSubmit) stamps relays/<key>.prompt-at: a person sent a prompt. The relay's brake (bundles hourly after 3 hours
 #     with no person's turn) reads it. A relay's own turn (its text starts "Mind" and carries the fixed "(data, not your user's words)") is not
 #     stamped, in case Claude Code runs this hook for it. It reads at most 4 KiB, writes one file, prints nothing, copies nothing, and exits 0.
-# fd 3 (Claude Code's stdout) is opened only for the four modes that print: a fd left open would be inherited by the detached relay the post
+#   - `filler-rule` (PreToolUse on the Mind's request_work, request_test_run and request_experiment) prints the owner's "no filler jobs" rule as
+#     additionalContext on fd 3 (context only: no permissionDecision, never blocks). It reads and discards its input (so a big tool input never
+#     meets a closed pipe), never parses it (no jq), copies nothing, writes no file and exits 0.
+# fd 3 (Claude Code's stdout) is opened only for the five modes that print: a fd left open would be inherited by the detached relay the post
 # mode starts, and Claude Code waits for the hook's stdout to close.
-case ${1:-} in pre|session-start|stop|mind-tool) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
+case ${1:-} in pre|session-start|stop|mind-tool|filler-rule) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
 umask 077
 dir="${MIND_CHECKIN_DIR:-$HOME/.config/mind}"
 bin="$dir/bin"
@@ -42,6 +45,12 @@ if [ "$mode" = pre ] || [ "$mode" = session-start ]; then
     _k=$(printf '%s' "$CLAUDE_CODE_MESSAGING_SOCKET" | cksum); _k=${_k%% *}
     case $_k in ''|*[!0-9]*) ;; *) mkdir -p "$dir/relays" && date +%s > "$dir/relays/$_k.hook-at.tmp.$$" && mv -f "$dir/relays/$_k.hook-at.tmp.$$" "$dir/relays/$_k.hook-at" ;; esac
   fi
+fi
+# filler-rule: the owner's rule (2026-12-07) shown to the model before it queues a job. Context only; it never blocks or fails a call.
+if [ "$mode" = filler-rule ]; then
+  cat >/dev/null 2>&1 || :
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"OWNER RULE (2026-12-07): never request a filler job, not one. Queue this job only if it directly serves a named owner request, an owner decision (D-number), the next step of an approved design review, a bug, a review HOLD fix, or a gating/needed test. Free pool PCs are fine when nothing needed is left. If you cannot name what this job serves in one line, do not send it."}}' >&3
+  exit 0
 fi
 # WR6: a person's prompt. Before anything else can run: no copy, no installed hook.
 if [ "$mode" = prompt ]; then
