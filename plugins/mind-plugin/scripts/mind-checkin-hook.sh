@@ -35,7 +35,8 @@ input=$(cat) || exit 0
 # BT16 - messages to sessions. The relay (mind-relay) is started HERE, by this same PostToolUse hook (and again by its Stop entry, so a relay that died
 # while the session idles comes back). One relay per socket path, not per session id: /clear gives a new id on the same socket, and the
 # relay polls the union of the bindings of every id registered for it. $1 = session id, $2 = "register" to add the id to the set.
-# Windows (no nc), cloud, -p and headless sessions (no socket in the environment) get none.
+# Cloud, -p and headless sessions (no socket in the environment) get none; a Unix without nc gets none. Windows (Git Bash) gets one through PowerShell
+# when powershell is there (WN1-WN8, DESIGN.md "Windows relay and hooks"): the socket is a named pipe, the relay is started detached by Start-Process.
 relay_ensure() {
   _sock=${CLAUDE_CODE_MESSAGING_SOCKET:-}
   [ -n "$_sock" ] && [ -n "${CLAUDE_CODE_MESSAGING_TOKEN:-}" ] || return 0
@@ -77,6 +78,8 @@ relay_ensure() {
         [ $((_tn - _tt)) -ge 60 ] || return 0
         # Only a process that is this socket's relay is signalled, never an unrelated one that reused the pid.
         _pa=$(ps -o args= -p "$_rp" 2>/dev/null)
+        # Git Bash's ps has no -o: its /proc names the command line (NUL separated).
+        [ -n "$_pa" ] || _pa=$(tr '\000' ' ' < "/proc/$_rp/cmdline" 2>/dev/null)
         case $_pa in *mind-relay*" $_rk"*) ;; *) return 0 ;; esac
         printf '%s\n' "$_tn" > "$dir/relays/$_rk.replacing"
         kill -TERM "$_rp" 2>/dev/null
@@ -94,7 +97,8 @@ relay_ensure() {
   fi
   mkdir -p "$dir/stamps" || return 0
   printf '%s\n' "$_rn" > "$dir/stamps/$1.rt"
-  command -v nc >/dev/null 2>&1 || return 0
+  _win=; case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) _win=1 ;; esac
+  if [ -n "$_win" ]; then command -v powershell >/dev/null 2>&1 || return 0; else command -v nc >/dev/null 2>&1 || return 0; fi
   [ -f "$here/mind-relay" ] || return 0
   # Only a sign-in that holds a RELAY token gets one; a check-in-only sign-in starts nothing.
   grep -qx 'mind:relay' "$dir"/origins/*/scope 2>/dev/null || return 0
@@ -111,6 +115,49 @@ relay_ensure() {
   if ! mkdir "$dir/relays/$_rk.lock" 2>/dev/null; then
     # A claim older than a minute belongs to a start that died.
     if [ -n "$(find "$dir/relays/$_rk.lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rm -rf "$dir/relays/$_rk.lock"; mkdir "$dir/relays/$_rk.lock" 2>/dev/null || return 0; else return 0; fi
+  fi
+  if [ -n "$_win" ]; then
+    # WN3/WN5: Windows. Claude's WINDOWS pid (tasklist knows no other): CLAUDE_PID when tasklist shows it, else our parent's, skipping a shell
+    # that was only in between (see the walk below). Then the relay is started by PowerShell's Start-Process, hidden: it has its own console, so it
+    # outlives this hook's console and a kill of the hook's process tree. The script is fixed text on stdin; the paths and arguments are in the environment.
+    win_up() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $1" /NH /FO CSV 2>/dev/null | grep -q "^\"[^\"]*\",\"$1\","; }
+    _cp=${CLAUDE_PID:-}
+    case $_cp in ''|*[!0-9]*) _cp= ;; *) win_up "$_cp" || _cp= ;; esac
+    if [ -z "$_cp" ]; then
+      # Walk up from our parent while it is a Git Bash shell. A Git Bash process has /proc/PID/winpid; a native Windows parent (Claude Code
+      # itself) has no /proc entry: Git Bash names its pid 1. Then Windows is asked for the parent of the last shell we passed (this hook when
+      # our own parent already is native): that parent is Claude. MIND_CHECKIN_PROC replaces /proc in tests.
+      _pr=${MIND_CHECKIN_PROC:-/proc}
+      _lw=; [ ! -r "$_pr/$$/winpid" ] || read -r _lw < "$_pr/$$/winpid"
+      _cp=$PPID; _hop=0
+      while :; do
+        _wp=; [ "$_cp" = 1 ] || [ ! -r "$_pr/$_cp/winpid" ] || read -r _wp < "$_pr/$_cp/winpid"
+        case $_wp in
+          ''|*[!0-9]*)
+            _cp=
+            case $_lw in ''|*[!0-9]*) ;; *)
+              _cp=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' powershell -NoProfile -NonInteractive -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=$_lw').ParentProcessId" </dev/null 2>/dev/null 3>&- | tr -d '\r' | head -n 1) ;;
+            esac
+            break ;;
+        esac
+        _comm=$(cat "$_pr/$_cp/exename" 2>/dev/null); _comm=${_comm##*/}
+        case $_comm in sh|sh.exe|bash|bash.exe|dash|dash.exe) ;; *) _cp=$_wp; break ;; esac
+        [ "$_hop" -lt 3 ] || { _cp=$_wp; break; }
+        _lw=$_wp; _cp=$(cat "$_pr/$_cp/ppid" 2>/dev/null); _hop=$((_hop + 1))
+        case $_cp in ''|*[!0-9]*) _cp=; break ;; esac
+      done
+    fi
+    # The paths reach Start-Process through the environment, never the script text: a quote-like character in a profile name (PowerShell also
+    # reads U+2018-U+201E as quotes) cannot end a string, and a non-ASCII name is not re-decoded in the OEM code page PowerShell reads stdin in.
+    _sh=$(command -v sh); [ ! -f "$_sh.exe" ] || _sh=$_sh.exe
+    _sw=$(cygpath -w "$_sh" 2>/dev/null); _rw=$(cygpath -w "$here/mind-relay" 2>/dev/null)
+    case $_cp in ''|*[!0-9]*) _sw= ;; esac
+    case $_rw in *\"*) _sw= ;; esac
+    if [ -z "$_sw" ] || [ -z "$_rw" ] || ! win_up "$_cp"; then rmdir "$dir/relays/$_rk.lock"; return 0; fi
+    printf '%s\n' 'Start-Process -WindowStyle Hidden -FilePath $env:MIND_RELAY_SH -ArgumentList $env:MIND_RELAY_ARGS' \
+      | MIND_RELAY_SH=$_sw MIND_RELAY_ARGS="\"$_rw\" $_rk $_cp" MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+        powershell -NoProfile -NonInteractive -Command - >/dev/null 2>&1 3>&-
+    return 0
   fi
   # Claude's pid: its own CLAUDE_PID when it is alive, else our parent, skipping a shell that was only in between.
   _cp=${CLAUDE_PID:-}

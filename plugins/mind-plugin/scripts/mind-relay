@@ -62,7 +62,9 @@
 #    a task whose live bindings are all raise-only (field 5 = r) posts no report lines either. A followed task is never filtered. A record that is dropped is
 #    acked in the ack's `dropped` list (never in .delivered, never counted by a cap) and noted in relays/KEY.dropped (epoch TAB id, 24 hours). Anything
 #    that does not carry the fields is posted as before.
-#  - The transport is the one function post_line, for a later PowerShell variant (Windows has no nc in Git Bash).
+#  - The transport is the one function post_line. Unix: nc to the socket. Windows (WN1-WN8, DESIGN.md "Windows relay and hooks"): the session's
+#    endpoint is a named pipe; Git Bash has no nc, so powershell writes the same two lines to it. The relay is started detached by the hook,
+#    and Claude's liveness is a tasklist check, not kill -0.
 umask 077
 LC_ALL=C
 export LC_ALL
@@ -113,15 +115,30 @@ tok=${CLAUDE_CODE_MESSAGING_TOKEN:-}
 unset CLAUDE_CODE_MESSAGING_TOKEN
 # No socket (cloud, -p, headless): nothing to write to.
 [ -n "$sock" ] && [ -n "$tok" ] || exit 0
-case $sock in /*) ;; *) exit 0 ;; esac
-case $sock in *[!A-Za-z0-9_./-]*) exit 0 ;; esac
 case $tok in *[!A-Za-z0-9_.=+/-]*) exit 0 ;; esac
-[ -S "$sock" ] || exit 0
-for t in nc curl awk sed tr date sleep kill mkdir mv; do command -v "$t" >/dev/null 2>&1 || exit 0; done
-# OpenBSD nc on Linux (Debian, Ubuntu) keeps the socket open after stdin ends until -w runs out: every post and probe took the full 5 s (2 s),
-# and the post was stamped that late. -N half-closes the socket at EOF, so the socket ends the connection at once. macOS's nc has no -N and
-# needs none (it half-closes at EOF already; its own -N takes a number, so the help line is matched by its text).
-NCN=; nc -h 2>&1 | grep -qi '^[[:space:]]*-N[[:space:]]*shutdown' && NCN=-N
+IS_WIN=
+case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) IS_WIN=1 ;; esac
+if [ -n "$IS_WIN" ]; then
+  # WN1/WN4: on native Windows the endpoint is a named pipe (\\.\pipe\NAME; Git Bash may show it as //./pipe/NAME). Only NAME is kept, and only from a
+  # strict alphabet: it goes into the PowerShell script text, never the token.
+  case $sock in
+    '\\.\pipe\'*) pipe=${sock#'\\.\pipe\'} ;;
+    '//./pipe/'*) pipe=${sock#'//./pipe/'} ;;
+    *) exit 0 ;;
+  esac
+  case $pipe in ''|*[!A-Za-z0-9_.-]*) exit 0 ;; esac
+  PSH=$(command -v powershell) || exit 0
+  for t in tasklist curl awk sed tr date sleep kill mkdir mv; do command -v "$t" >/dev/null 2>&1 || exit 0; done
+else
+  case $sock in /*) ;; *) exit 0 ;; esac
+  case $sock in *[!A-Za-z0-9_./-]*) exit 0 ;; esac
+  [ -S "$sock" ] || exit 0
+  for t in nc curl awk sed tr date sleep kill mkdir mv; do command -v "$t" >/dev/null 2>&1 || exit 0; done
+  # OpenBSD nc on Linux (Debian, Ubuntu) keeps the socket open after stdin ends until -w runs out: every post and probe took the full 5 s (2 s),
+  # and the post was stamped that late. -N half-closes the socket at EOF, so the socket ends the connection at once. macOS's nc has no -N and
+  # needs none (it half-closes at EOF already; its own -N takes a number, so the help line is matched by its text).
+  NCN=; nc -h 2>&1 | grep -qi '^[[:space:]]*-N[[:space:]]*shutdown' && NCN=-N
+fi
 
 mkdir -p "$dir/relays" || exit 0
 pidf="$dir/relays/$key.pid"
@@ -232,7 +249,7 @@ claude_version() {
   # Claude Code sets CLAUDE_CODE_EXECPATH for its Bash tool but NOT for hooks (seen on 2.1.318), and this relay is started by a
   # hook. So ask the running session's own pid which executable it is: never the `claude` on PATH, which an auto-update may
   # already point at a different version than the one running.
-  if [ -z "$_p" ]; then
+  if [ -z "$_p" ] && [ -z "$IS_WIN" ]; then
     if [ -r "/proc/$cpid/exe" ]; then
       _p=$(readlink "/proc/$cpid/exe" 2>/dev/null)
     else
@@ -242,6 +259,25 @@ claude_version() {
     fi
   fi
   _v=
+  if [ -n "$IS_WIN" ]; then
+    # WN3/WN7: no /proc/PID/exe and no lsof. Ask Windows for the process's image path, then read the version from the version folder
+    # (versions/2.1.319/claude.exe) or the file name, else from --version.
+    [ -n "$_p" ] || _p=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$PSH" -NoProfile -NonInteractive -Command "(Get-Process -Id $cpid).Path" 2>/dev/null </dev/null | tr -d '\r' | head -n 1)
+    case $_p in [A-Za-z]:*) _p=$(cygpath -u "$_p" 2>/dev/null) ;; esac
+    case $_p in
+      /*)
+        _b=${_p##*/}; _b=${_b%.exe}; _d=${_p%/*}; _d=${_d##*/}
+        for _c in "$_b" "$_d"; do
+          case $_c in ''|*[!0-9.]*|.*|*..*|*.) ;; *) _v=$_c; break ;; esac
+        done
+        if [ -z "$_v" ] && [ -x "$_p" ]; then
+          _v=$("$_p" --version 2>/dev/null </dev/null | head -n 1 | sed -n -E 's/^([0-9]+(\.[0-9]+)*)( .*)?$/\1/p')
+        fi
+        ;;
+    esac
+    printf '%s' "${_v:-unknown}"
+    return 0
+  fi
   case $_p in
     /*)
       _b=${_p##*/}
@@ -300,7 +336,14 @@ case $mid in ''|*[!0-9a-f]*) mid= ;; esac
 relay_id="m$mid-$key"
 
 # ---------------------------------------------------------------- liveness
-alive() { kill -0 "$cpid" 2>/dev/null && [ -S "$sock" ]; }
+# WN3: kill -0 does not see a Windows pid from Git Bash, so on Windows Claude's liveness is one tasklist call (CSV: "image","pid",...). The pipe has no
+# file to look for; a gone session shows as a failed probe instead.
+win_alive() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' tasklist /FI "PID eq $1" /NH /FO CSV 2>/dev/null | grep -q "^\"[^\"]*\",\"$1\","; }
+if [ -n "$IS_WIN" ]; then
+  alive() { win_alive "$cpid"; }
+else
+  alive() { kill -0 "$cpid" 2>/dev/null && [ -S "$sock" ]; }
+fi
 # Sleep $1 seconds in ticks, leaving early (status 1) when the session or its socket is gone.
 nap() {
   _n=$1
@@ -315,14 +358,32 @@ nap() {
 # The transport: one JSON text (already escaped) as a user turn, after the auth line. No reply line exists.
 # The post is stamped (and the session's idle state read) BEFORE the send: a session that wakes and runs a hook while nc is still open would
 # otherwise look older than its own post, and its wake would go unproven (WR3, the version proof).
+# WN1/WN2: Windows writes the same bytes through PowerShell. The script is fixed text (the validated pipe name and a timeout, no secret) in the
+# arguments; the lines, token included, arrive on stdin and are copied as raw bytes to the pipe, so no encoding changes them. Exit 0 = written.
+pipe_write() {
+  _pwscr="\$ErrorActionPreference='Stop';try{\$m=New-Object System.IO.MemoryStream;[Console]::OpenStandardInput().CopyTo(\$m);\$b=\$m.ToArray();"
+  _pwscr="$_pwscr\$p=New-Object System.IO.Pipes.NamedPipeClientStream('.','$pipe',[System.IO.Pipes.PipeDirection]::Out);\$p.Connect($(($1 * 1000)));"
+  _pwscr="$_pwscr\$p.Write(\$b,0,\$b.Length);\$p.Flush();\$p.Dispose();exit 0}catch{exit 1}"
+  MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$PSH" -NoProfile -NonInteractive -Command "$_pwscr" >/dev/null 2>&1
+}
 post_line() {
   mark_snap
+  if [ -n "$IS_WIN" ]; then
+    {
+      printf '{"type":"auth","token":"%s"}\n' "$tok"
+      printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$1"
+    } | pipe_write 5 && mark_posted
+    return
+  fi
   {
     printf '{"type":"auth","token":"%s"}\n' "$tok"
     printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$1"
   } | nc $NCN -U -w 5 "$sock" >/dev/null 2>&1 && mark_posted
 }
-probe() { printf '{"type":"auth","token":"%s"}\n' "$tok" | nc $NCN -U -w 2 "$sock" >/dev/null 2>&1; }
+probe() {
+  if [ -n "$IS_WIN" ]; then printf '{"type":"auth","token":"%s"}\n' "$tok" | pipe_write 2; return; fi
+  printf '{"type":"auth","token":"%s"}\n' "$tok" | nc $NCN -U -w 2 "$sock" >/dev/null 2>&1
+}
 # A refused probe is tried again 3 times, 5 s apart, before the relay gives up (a busy Claude Code may miss one).
 probe_alive() {
   _pi=0

@@ -936,7 +936,7 @@ cmd_login() {
   print_linked
   [ "$defaulted" = 0 ] || warn_no_servers "$origin"
   if [ "$got" = "$RELAY_SCOPE" ]; then
-    printf 'Messages people send to your sessions on a task reach them, quoted, as data. Windows, cloud and headless sessions have no relay.\n'
+    printf 'Messages people send to your sessions on a task reach them, quoted, as data. Cloud and headless sessions have no relay.\n'
   elif [ "$asked" = "$RELAY_SCOPE" ]; then
     printf 'This Mind did not offer message delivery, so you are signed in for check-ins only.\n'
   fi
@@ -1102,9 +1102,10 @@ machine_id() {
 }
 # Current session id: Claude Code session id, or Antigravity conversation id when running in agy.
 session_id() { sanitize "${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"; }
-# Windows (Git Bash) and a Linux without nc have no relay: nothing can write into a session there.
+# A Unix without nc has no relay: nothing can write into a session there. Windows (Git Bash) has none without powershell, which writes to the
+# session's named pipe in nc's place (WN1, DESIGN.md "Windows relay and hooks").
 no_relay_platform() {
-  case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
+  case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) ! command -v powershell >/dev/null 2>&1; return ;; esac
   ! command -v nc >/dev/null 2>&1
 }
 stamp() { _sv=0; [ -f "$1" ] && read -r _sv < "$1"; num "$_sv"; } # the epoch in a stamp file, 0 when there is none
