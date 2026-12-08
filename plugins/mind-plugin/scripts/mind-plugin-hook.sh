@@ -31,9 +31,10 @@
 #   - `filler-rule` (PreToolUse on the Mind's request_work, request_test_run and request_experiment) prints the owner's "no filler jobs" rule as
 #     additionalContext on fd 3 (context only: no permissionDecision, never blocks). It reads and discards its input (so a big tool input never
 #     meets a closed pipe), never parses it (no jq), copies nothing, writes no file and exits 0.
-# fd 3 (Claude Code's stdout) is opened only for the five modes that print: a fd left open would be inherited by the detached relay the post
+#   - `wait-post` (PostToolUse) and `wait-stop` (Stop): the wait backstop (owner request 2026-12-07), described where they run below.
+# fd 3 (Claude Code's stdout) is opened only for the seven modes that print: a fd left open would be inherited by the detached relay the post
 # mode starts, and Claude Code waits for the hook's stdout to close.
-case ${1:-} in pre|session-start|stop|mind-tool|filler-rule) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
+case ${1:-} in pre|session-start|stop|mind-tool|filler-rule|wait-post|wait-stop) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
 umask 077
 dir="${MIND_CHECKIN_DIR:-$HOME/.config/mind}"
 bin="$dir/bin"
@@ -139,21 +140,11 @@ if [ "$mode" = pre ]; then
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"A subagent cannot be woken by a Mind watch: a wake reaches only the top-level session. Set the watch with the Mind watch tool, then run %s/bin/mind-checkin wait <watchId> in the background, or leave the watch to the top-level session."}}\n' "$(printf '%s' "$dir" | tr -d '"\\')" >&3
   exit 0
 fi
-# SJ1: `mind-tool` (PreToolUse on the Mind's own tools that take `session`) fills in `session: {name, id}` with the REAL Claude Code
-# session, so a to-do / decision shows which session raised it, and withdraw / reveal can prove it. It answers
-# {"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":<tool_input with session>}} on fd 3, with no permissionDecision (the
-# person's own permission rules still apply). It copies nothing, never blocks and never fails a call: any doubt prints nothing, so the
-# call goes through unchanged. POSIX sh + awk only (no jq, no node); the awk runs in the C locale, so it works in bytes.
-if [ "$mode" = mind-tool ]; then
-  # The tools whose input schema has `session: SESSION_ARG`. mcp/src/test/sessionHookDrift.test.ts fails when this list or the matcher in
-  # hooks.json differs from the MCP registrations.
-  MIND_SESSION_TOOLS="add_criterion add_mockup attach_decision_writeup comment_on_criterion complete_todo edit_criterion mark_urgent propose_criterion_change propose_system_change propose_tree_change raise_decision remove_criterion report report_criterion_progress reveal_decision session_eta set_criterion_position set_required_roles submit_spec wait_for_decisions withdraw_decision withdraw_proposal"
-  input=$(head -c 262145) || exit 0
-  [ "$(printf '%s' "$input" | wc -c)" -le 262144 ] || exit 0 # over 256 KB
-  # The scanner: depth-1 members of a JSON object, string-aware. load(s) splits s into the byte array C once (a substr per byte is
-  # O(length) in macOS awk, so a 256 KB input would take seconds); members(i) then fills KS / KE (raw key start / end), MS / ME (value
-  # start / end) and MN, and returns the index of the closing brace, or 0 when the text is not an object it understands.
-  _lib='function load(s){NC=split(s,C,"");return NC}
+# The scanner (used by `mind-tool`, `wait-post` and `wait-stop`): depth-1 members of a JSON object, string-aware. load(s) splits s into the
+# byte array C once (a substr per byte is O(length) in macOS awk, so a 256 KB input would take seconds); members(i) then fills KS / KE (raw
+# key start / end), MS / ME (value start / end) and MN, and returns the index of the closing brace, or 0 when the text is not an object it
+# understands.
+_lib='function load(s){NC=split(s,C,"");return NC}
 function ws(i,  c){while(i<=NC){c=C[i];if(c==" "||c=="\t"||c=="\n"||c=="\r")i++;else break}return i}
 function skipstr(i,  c){i++;while(i<=NC){c=C[i];if(c=="\\")i+=2;else if(c=="\"")return i+1;else i++}return 0}
 function skipval(i,  c,d,j){c=C[i]
@@ -184,6 +175,199 @@ function strval(s,k){if(C[MS[k]]!="\"")return "";return substr(s,MS[k]+1,ME[k]-M
 function unesc(r,  o,p,c){o="";while((p=index(r,"\\"))>0){c=substr(r,p+1,1)
   if(c=="\\"||c=="/"||c=="\""){o=o substr(r,1,p-1) c}else{BAD=1;return ""}
   r=substr(r,p+2)}return o r}'
+# Wait backstop (owner request 2026-12-07): a session must never wait on a launch that did not start, and must hold one backstop watch
+# while it waits, so a missed or never-sent event cannot leave it waiting forever. POSIX sh + awk only (no jq, no python); it copies
+# nothing, exits before the installed hook, and never fails a call. The ledger is ${MIND_WAITS_DIR:-~/.claude/waits}/<session_id>.jsonl
+# (one JSON object a line; files untouched for 7 days are removed; a file over 600 lines keeps its last 300).
+#   - `wait-post` (PostToolUse on Agent, Task, Bash and the Mind's request_work, request_test_run, request_experiment, watch, unwatch):
+#     a launch that failed (an `error` key, isError, a Mind request with no jobId; an Agent answer by its own top-level keys only) prints
+#     additionalContext "LAUNCH FAILED ... Do NOT wait on it" and records nothing. A launch with an id (a background Agent's agentId, a
+#     Mind request's jobId; MCP answers come as content blocks of escaped JSON) is recorded; a foreground Agent (status completed, or no id)
+#     is not. A watch that is open (the Mind watch tool, or `mind-checkin watch` printing "watch <id>: open") is recorded as a backstop with
+#     its end time (the reply's until, else --until / until, else 24 h; a one-shot time watch ends at its target) and rep:1 when it is a time
+#     watch with an every: target: only those are a backstop (owner rule 2026-12-07; DESIGN.md WB4). "relay: not live" records
+#     it as not live and says so: it counts once `mind-checkin wait <id>` runs in the background. `mind-checkin watches` (or its "no open
+#     watches") replaces the backstops with what the Mind says is open (a watch set before this hook existed counts for 2 h a listing);
+#     unwatch removes one. A subagent's call (agent_id) only ever gets the LAUNCH FAILED context: it writes nothing.
+#   - `wait-stop` (Stop, only when signed in: some origins/*/refresh): launches in the last 24 h that came after the last ask, and no live
+#     repeating backstop: {"decision":"block"} once, naming the installed mind-checkin, and the
+#     ask is recorded so the same launches are never asked about again. stop_hook_active, a hook_event_name other than Stop (SubagentStop),
+#     or an agent_id: nothing.
+_wlib='
+function ld(s){CUR=s;return load(s)}
+function rv(key,  k){k=find(key);if(k<=0)return "";return substr(CUR,MS[k],ME[k]-MS[k]+1)}
+function hexv(h,  i,v,c){v=0;h=tolower(h);for(i=1;i<=4;i++){c=index("0123456789abcdef",substr(h,i,1));if(!c)return -1;v=v*16+c-1}return v}
+function jdec(r,  o,p,c,v){if(substr(r,1,1)!="\"")return r
+  r=substr(r,2,length(r)-2);if(length(r)>65536)r=substr(r,1,65536);o=""
+  while((p=index(r,"\\"))>0){c=substr(r,p+1,1);o=o substr(r,1,p-1)
+    if(c=="n")o=o "\n";else if(c=="t"||c=="r"||c=="b"||c=="f")o=o " "
+    else if(c=="u"){v=hexv(substr(r,p+2,4));o=o ((v>=32&&v<127)?sprintf("%c",v):"?");r=substr(r,p+6);continue}
+    else o=o c
+    r=substr(r,p+2)}
+  return o r}
+function clean(s,n){gsub(/"/,"\047",s);gsub(/\\/,"/",s);gsub(/[^ -~]/," ",s);gsub(/  +/," ",s);sub(/^ /,"",s);if(length(s)>n)s=substr(s,1,n) "...";return s}
+function grab(r,re,  m){if(!match(r,re))return "";m=substr(r,RSTART,RLENGTH);sub(/.*"/,"",m);return m}
+function allids(r,keys,  re,m,o,n){re=BQ keys BQ " *: *" BQ "[A-Za-z0-9_-]+";o="";n=0
+  while(match(r,re)){m=substr(r,RSTART,RLENGTH);sub(/.*"/,"",m);r=substr(r,RSTART+RLENGTH)
+    if(length(m)<=100&&!index(" " o " "," " m " ")){o=o (o==""?"":" ") m;if(++n>=10)break}}
+  return o}
+function strend(t,  i,c){i=2;while(i<=length(t)){c=substr(t,i,1);if(c=="\\")i+=2;else if(c=="\"")return i;else i++}return 0}
+function snip(r,  t,e){if(match(r,/"text" *: *"/)){t=substr(substr(r,RSTART+RLENGTH-1),1,2000);e=strend(t);if(e)return clean(jdec(substr(t,1,e)),300)}
+  if(substr(r,1,1)=="\"")return clean(jdec(r),300);return clean(r,300)}
+function iso2ep(s,  y,mo,d,h,mi,se,z,off,yy,era,yoe,doy){
+  if(s !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]/)return 0
+  y=substr(s,1,4)+0;mo=substr(s,6,2)+0;d=substr(s,9,2)+0;h=substr(s,12,2)+0;mi=substr(s,15,2)+0;se=0;z=substr(s,17)
+  if(z ~ /^:[0-9][0-9]/){se=substr(z,2,2)+0;z=substr(z,4)}
+  sub(/^\.[0-9]+/,"",z);off=0
+  if(z ~ /^[+-][0-9][0-9]:?[0-9][0-9]$/){off=(substr(z,2,2)*3600+substr(z,length(z)-1,2)*60)*(substr(z,1,1)=="-"?-1:1)}
+  else if(z!=""&&z!="Z"&&z!="z")return 0
+  if(mo<1||mo>12||d<1||d>31)return 0
+  yy=y-(mo<=2);era=int(yy/400);yoe=yy-era*400;doy=int((153*(mo>2?mo-3:mo+9)+2)/5)+d-1
+  return (era*146097+yoe*365+int(yoe/4)-int(yoe/100)+doy-719468)*86400+h*3600+mi*60+se-off}
+function dur(u,  m){if(u !~ /^[0-9]+[smhd]$/||length(u)>7)return -1;m=substr(u,length(u),1);return (u+0)*(m=="s"?1:(m=="m"?60:(m=="h"?3600:86400)))}
+function wend(rep,u,kind,target,  x,y){x=iso2ep(rep)
+  if(x<=0){x=dur(u);if(x>=0)x=NOW+x;else{x=iso2ep(u);if(x<=0)x=NOW+86400}}
+  if(kind=="time"){y=iso2ep(target);if(y>0&&y<x)x=y}
+  return x}
+function bs(w,u,live,tg,rep){printf "L {\"at\":%.0f,\"type\":\"backstop\",\"until\":%.0f,\"wid\":\"%s\",\"live\":%d,\"rep\":%d,\"target\":\"%s\"}\n",NOW,u,w,live,rep,clean(tg,80)}
+function isrep(k,t){return (tolower(k)=="time"&&tolower(t) ~ /^every:[0-9]+[mh]$/)}
+function rec1(ty,w){printf "L {\"at\":%.0f,\"type\":\"%s\",\"wid\":\"%s\"}\n",NOW,ty,w}
+function agchk(r,  x){sub(/^[ \t\n\r]+/,"",r);if(substr(r,1,1)!="{")return 0;ld(r);if(!members(1))return 0
+  x=rv("error");if(x!=""&&x!="null"&&x!="false"&&x!="\"\"")AGERR=1
+  x=rv("isError");if(x=="")x=rv("is_error");if(x=="true")AGERR=1
+  x=jdec(rv("agentId"));if(x=="")x=jdec(rv("agent_id"))
+  if(x ~ /^[A-Za-z0-9_-]+$/&&length(x)<=100)AGID=x
+  return 1}
+function lnum(l,k,  m){if(!match(l,"\"" k "\":[0-9]+"))return 0;m=substr(l,RSTART,RLENGTH);sub(/.*:/,"",m);return m+0}
+function lstr(l,k,  m){if(!match(l,"\"" k "\":\"[^\"]*\""))return "";m=substr(l,RSTART,RLENGTH);sub(/^"[^"]*":"/,"",m);return substr(m,1,length(m)-1)}
+function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc){
+  if(ev!=""&&ev!="Stop")exit
+  if(rv("stop_hook_active")=="true"||sa!=""||sid=="")exit
+  f=ENVIRON["WAITS"] "/" sid ".jsonl";n=0;RS="\n"
+  while((getline l < f)>0){at=lnum(l,"at");if(at<NOW-604800)continue;ty=lstr(l,"type");w=lstr(l,"wid")
+    if(ty=="launch"){if(at>NOW-86400){n++;LA[n]=at;LI[n]=lstr(l,"id") " (" lstr(l,"desc") ")"}}
+    else if(ty=="backstop"){u=lnum(l,"until");if(w=="")w="#" at;if(KU[w]>u)u=KU[w];KU[w]=u;BU[w]=u;BL[w]=(lnum(l,"live")||(w in WS));if(lnum(l,"rep"))KR[w]=1}
+    else if(ty=="waiter"){WS[w]=1;if(w in BU)BL[w]=1}
+    else if(ty=="unwatch"){if(w in BU)delete BU[w]}
+    else if(ty=="clear"){for(w in BU)delete BU[w]}
+    else if(ty=="nudged")n=0}
+  close(f)
+  for(w in BU)if(BU[w]>NOW&&BL[w]&&KR[w])exit
+  cnt=0;names=""
+  for(i=1;i<=n;i++){cnt++;if(cnt<=8)names=names (names==""?"":", ") LI[i]}
+  if(!cnt)exit
+  printf "L {\"at\":%.0f,\"type\":\"nudged\"}\n",NOW
+  mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"
+  print "B BACKSTOP NEEDED: you launched " cnt " thing(s) in the last 24 h and no repeating time watch is live (a job, pr or one-shot watch is not a backstop): " clean(names,600) ". Before ending the turn, set ONE backstop (owner rule 2026-12-07): " mc " watch time every:30m --until <longest wait> --note \047check <ids> are alive\047 (or the Mind watch tool, kind time, target every:30m). On each tick, check that every awaited item is still running or done (ListAgents, get_job, gh run list), not only whether a result arrived. If nothing is awaited any more, say so and end the turn. This is asked once for these launches."
+  exit}
+BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__"}
+NR==1{s=$0}
+END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
+  ld(s);if(!members(ws(1)))exit
+  ev=jdec(rv("hook_event_name"));sid=jdec(rv("session_id"));sa=rv("agent_id")
+  if(sid !~ /^[A-Za-z0-9_-]+$/||length(sid)>100)sid=""
+  rec=(sid!=""&&sa=="");if(rec)print "S " sid
+  if(ENVIRON["MODE"]=="wait-stop")stop()
+  if(ev!=""&&ev!="PostToolUse")exit
+  t=jdec(rv("tool_name"));ti=rv("tool_input");tr=rv("tool_response")
+  if(substr(tr,1,1)=="\""){x=jdec(tr);if(x ~ /^[ \t\n\r]*[{[]/)tr=x}
+  err=0;status="";so=""
+  if(substr(tr,1,1)=="{"){ld(tr);if(members(1)){x=rv("error");if(x!=""&&x!="null"&&x!="false"&&x!="\"\"")err=1
+      x=rv("isError");if(x=="")x=rv("is_error");if(x=="true")err=1
+      status=jdec(rv("status"));so=jdec(rv("stdout"))}}
+  if(tr ~ /"is_?[Ee]rror" *: *true/)err=1
+  desc="";cmd="";rib="";wu="";wk="";wt="";wwid=""
+  if(substr(ti,1,1)=="{"){ld(ti);if(members(1)){desc=jdec(rv("description"));if(desc=="")desc=jdec(rv("benefit"));if(desc=="")desc=jdec(rv("text"))
+      cmd=jdec(rv("command"));rib=rv("run_in_background");wu=jdec(rv("until"));wk=jdec(rv("kind"));wt=jdec(rv("target"));wwid=jdec(rv("watchId"))}}
+  short=t;sub(/^mcp__plugin_mind-plugin_mind__/,"",short)
+  if(t=="Agent"||t=="Task"||t==P "request_work"||t==P "request_test_run"||t==P "request_experiment"){
+    ag=(t=="Agent"||t=="Task")
+    # An Agent answer counts only by its own top-level keys (or those of a first content block that is itself a JSON object), never by
+    # the words of a report: a foreground result may quote {"error": ...} or a jobId in its prose.
+    if(ag){AGID="";AGERR=0;agchk(tr)
+      if(AGID==""&&!AGERR&&match(tr,/"text" *: *"/)){x=substr(substr(tr,RSTART+RLENGTH-1),1,65536);e=strend(x);if(e)agchk(jdec(substr(x,1,e)))}
+      ids=AGID;if(AGERR)err=1}
+    else ids=allids(tr,"(jobId|job_id)")
+    fail=err
+    if(!fail&&!ag&&ids=="")fail=1
+    if(fail){print "C LAUNCH FAILED (" clean(short,60) "): " snip(tr) " -- Nothing is running and nothing will ever notify you about it. Do NOT wait on it. Fix the cause and launch again now, or tell the user it did not start.";exit}
+    if(ag&&status=="completed")exit
+    if(ids==""||!rec)exit
+    printf "L {\"at\":%.0f,\"type\":\"launch\",\"tool\":\"%s\",\"id\":\"%s\",\"desc\":\"%s\"}\n",NOW,clean(short,60),ids,clean(desc,80)
+    exit}
+  if(t==P "watch"){
+    if(err){print "C BACKSTOP NOT SET: the Mind watch call failed: " snip(tr) " -- No watch holds this wait. Fix the cause and set the watch again before you end the turn.";exit}
+    if(match(tr,BQ "state" BQ " *: *" BQ "fired"))exit
+    w=grab(tr,BQ "watchId" BQ " *: *" BQ "[A-Za-z0-9_-]+")
+    if(w==""||length(w)>64||!rec)exit
+    bs(w,wend(grab(tr,BQ "until" BQ " *: *" BQ "[0-9TZtz:.+-]+"),wu,wk,wt),1,wk " " wt,isrep(wk,wt))
+    exit}
+  if(t==P "unwatch"){if(rec&&!err&&wwid ~ /^[A-Za-z0-9_-]+$/&&length(wwid)<=64)rec1("unwatch",wwid);exit}
+  if(t!="Bash"||!rec||err)exit
+  c=cmd;gsub(/["\047\\]/,"",c);gsub(/[\t\n\r]/," ",c)
+  if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+watch([^A-Za-z0-9_-]|$)/)){
+    rest=substr(c,RSTART+RLENGTH);if(match(rest,/[;&|)<>`]/))rest=substr(rest,1,RSTART-1)
+    n=split(rest,A," ");un=""
+    for(i=1;i<=n;i++){if(A[i]=="--until"&&i<n)un=A[i+1];else if(index(A[i],"--until=")==1)un=substr(A[i],9)}
+    if(!match(so,/watch [A-Za-z0-9_-]+: open/))exit
+    w=substr(so,RSTART+6,RLENGTH-12);if(length(w)>64)exit
+    live=(index(so,"relay: not live")?0:1)
+    bs(w,wend("",un,A[1],A[2]),live,A[1] " " A[2],isrep(A[1],A[2]))
+    if(!live)print "C BACKSTOP NOT LIVE: watch " w " is set, but the relay is not live here, so it cannot wake this session by itself. Run the mind-checkin wait command the watch printed (mind-checkin wait " w ") in the background now (Bash run_in_background); until then nothing holds this wait."
+    exit}
+  if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+unwatch[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(length(w)<=64)rec1("unwatch",w);exit}
+  if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+wait[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(rib=="true"&&length(w)<=64)rec1("waiter",w);exit}
+  if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+watches([^A-Za-z0-9_-]|$)/)){
+    if(!index(so,"no open watches")&&!match(so,/watch [A-Za-z0-9_-]+: /))exit
+    printf "L {\"at\":%.0f,\"type\":\"clear\"}\n",NOW
+    x=so;k=0
+    while(match(x,/watch [A-Za-z0-9_-]+: open/)){w=substr(x,RSTART+6,RLENGTH-12);x=substr(x,RSTART+RLENGTH);if(length(w)<=64)bs(w,NOW+7200,1,"open, from mind-checkin watches",0);if(++k>=20)break}
+    exit}
+}'
+if [ "$mode" = wait-post ] || [ "$mode" = wait-stop ]; then
+  waits=${MIND_WAITS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/waits}
+  input=$(head -c 2097153) || exit 0
+  # Bash: only a mind-checkin command matters, so every other command skips the scan (no fork before this line).
+  if [ "$mode" = wait-post ]; then
+    case $input in *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) case $input in *mind-checkin*) ;; *) exit 0 ;; esac ;; esac
+  else
+    # Stop: not signed in to any Mind (no origins/*/refresh, as mind-checkin's signed_in_origins), so no watch can be set or wake
+    # this session: asking for one would be a block the model cannot clear.
+    _si=; for _od in "$dir"/origins/*/; do [ -s "$_od/refresh" ] && _si=1; done
+    [ -n "$_si" ] || exit 0
+  fi
+  [ "$(printf '%s' "$input" | wc -c)" -le 2097152 ] || exit 0 # over 2 MB: no launch or watch answer is that big
+  now=$(date +%s); case $now in ''|*[!0-9]*) exit 0 ;; esac
+  # The command the Stop reason names: the installed mind-checkin (single-quoted, so a home folder with a space still works), else the bare name.
+  _mc=mind-checkin; [ -f "$bin/mind-checkin" ] && _mc="sh '$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"
+  _w=$(printf '%s' "$input" | NOW=$now WAITS=$waits MODE=$mode MC=$_mc LC_ALL=C awk "$_lib$_wlib" 2>/dev/null) || _w=
+  [ -n "$_w" ] || exit 0
+  _sid=$(printf '%s\n' "$_w" | sed -n 's/^S //p' | head -n 1)
+  case $_sid in ''|*[!A-Za-z0-9_-]*) _sid= ;; esac
+  if [ -n "$_sid" ] && printf '%s\n' "$_w" | grep -q '^L ' && mkdir -p "$waits" 2>/dev/null; then
+    _f="$waits/$_sid.jsonl"
+    printf '%s\n' "$_w" | sed -n 's/^L //p' >> "$_f"
+    _n=$(wc -l < "$_f" 2>/dev/null | tr -d ' '); case $_n in ''|*[!0-9]*) _n=0 ;; esac
+    if [ "$_n" -gt 600 ]; then tail -n 300 "$_f" > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"; rm -f "$_f.tmp.$$"; fi
+    find "$waits" -type f -name '*.jsonl' -mtime +7 -exec rm -f {} + 2>/dev/null
+  fi
+  _c=$(printf '%s\n' "$_w" | sed -n 's/^C //p' | head -n 1)
+  [ -z "$_c" ] || printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}\n' "$_c" >&3
+  _b=$(printf '%s\n' "$_w" | sed -n 's/^B //p' | head -n 1)
+  [ -z "$_b" ] || printf '{"decision":"block","reason":"%s"}\n' "$_b" >&3
+  exit 0
+fi
+# SJ1: `mind-tool` (PreToolUse on the Mind's own tools that take `session`) fills in `session: {name, id}` with the REAL Claude Code
+# session, so a to-do / decision shows which session raised it, and withdraw / reveal can prove it. It answers
+# {"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":<tool_input with session>}} on fd 3, with no permissionDecision (the
+# person's own permission rules still apply). It copies nothing, never blocks and never fails a call: any doubt prints nothing, so the
+# call goes through unchanged. POSIX sh + awk only (no jq, no node); the awk runs in the C locale, so it works in bytes.
+if [ "$mode" = mind-tool ]; then
+  # The tools whose input schema has `session: SESSION_ARG`. mcp/src/test/sessionHookDrift.test.ts fails when this list or the matcher in
+  # hooks.json differs from the MCP registrations.
+  MIND_SESSION_TOOLS="add_criterion add_mockup attach_decision_writeup comment_on_criterion complete_todo edit_criterion mark_urgent propose_criterion_change propose_system_change propose_tree_change raise_decision remove_criterion report report_criterion_progress reveal_decision session_eta set_criterion_position set_required_roles submit_spec wait_for_decisions withdraw_decision withdraw_proposal"
+  input=$(head -c 262145) || exit 0
+  [ "$(printf '%s' "$input" | wc -c)" -le 262144 ] || exit 0 # over 256 KB
   # Stage A: the hook input's top-level session_id (a UUID), transcript_path and cwd, one per line; nothing for another tool.
   _a=$(printf '%s' "$input" | MIND_SESSION_TOOLS="$MIND_SESSION_TOOLS" LC_ALL=C awk "$_lib"'
 BEGIN{RS="\001"}
