@@ -933,7 +933,7 @@ crash_check
 while :; do
   trim_log
   if ! find_origin; then
-    log "no launcher sign-in; run: mind-checkin install --launcher"
+    log "no launcher sign-in; run: $dir/bin/mind-checkin install --launcher"
     [ -z "$ONCE" ] || exit 0
     sleep 60; continue
   fi

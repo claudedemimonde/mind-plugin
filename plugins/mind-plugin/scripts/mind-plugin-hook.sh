@@ -260,7 +260,7 @@ function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc){
   mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"
   print "B BACKSTOP NEEDED: you launched " cnt " thing(s) in the last 24 h and no repeating time watch is live (a job, pr or one-shot watch is not a backstop): " clean(names,600) ". Before ending the turn, set ONE backstop (owner rule 2026-12-07): " mc " watch time every:30m --until <longest wait> --note \047check <ids> are alive\047 (or the Mind watch tool, kind time, target every:30m). On each tick, check that every awaited item is still running or done (ListAgents, get_job, gh run list), not only whether a result arrived. If nothing is awaited any more, say so and end the turn. This is asked once for these launches."
   exit}
-BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__"}
+BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__";mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"}
 NR==1{s=$0}
 END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
   ld(s);if(!members(ws(1)))exit
@@ -313,7 +313,7 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     w=substr(so,RSTART+6,RLENGTH-12);if(length(w)>64)exit
     live=(index(so,"relay: not live")?0:1)
     bs(w,wend("",un,A[1],A[2]),live,A[1] " " A[2],isrep(A[1],A[2]))
-    if(!live)print "C BACKSTOP NOT LIVE: watch " w " is set, but the relay is not live here, so it cannot wake this session by itself. Run the mind-checkin wait command the watch printed (mind-checkin wait " w ") in the background now (Bash run_in_background); until then nothing holds this wait."
+    if(!live)print "C BACKSTOP NOT LIVE: watch " w " is set, but the relay is not live here, so it cannot wake this session by itself. Run the wait command the watch printed (" mc " wait " w ") in the background now (Bash run_in_background); until then nothing holds this wait."
     exit}
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+unwatch[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(length(w)<=64)rec1("unwatch",w);exit}
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+wait[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(rib=="true"&&length(w)<=64)rec1("waiter",w);exit}
@@ -339,7 +339,7 @@ if [ "$mode" = wait-post ] || [ "$mode" = wait-stop ]; then
   [ "$(printf '%s' "$input" | wc -c)" -le 2097152 ] || exit 0 # over 2 MB: no launch or watch answer is that big
   now=$(date +%s); case $now in ''|*[!0-9]*) exit 0 ;; esac
   # The command the Stop reason names: the installed mind-checkin (single-quoted, so a home folder with a space still works), else the bare name.
-  _mc=mind-checkin; [ -f "$bin/mind-checkin" ] && _mc="sh '$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"
+  _mc="'$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"; [ -f "$bin/mind-checkin" ] && _mc="sh '$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"
   _w=$(printf '%s' "$input" | NOW=$now WAITS=$waits MODE=$mode MC=$_mc LC_ALL=C awk "$_lib$_wlib" 2>/dev/null) || _w=
   [ -n "$_w" ] || exit 0
   _sid=$(printf '%s\n' "$_w" | sed -n 's/^S //p' | head -n 1)
@@ -526,6 +526,21 @@ if need_copy; then
   fi
 fi
 
+# MO6: once per computer, put mind-checkin on PATH with a link in ~/.local/bin (never a login shell, never a failure, never a wait).
+# Nothing is done when the stamp is there, ~/.local/bin is missing, a mind-checkin is already on PATH, or that name is taken.
+if [ "$mode" = session-start ] && [ ! -e "$dir/.path-link" ] && [ -f "$bin/mind-checkin" ] && [ -d "$HOME/.local/bin" ]; then
+  # The stamp is written only when the name now leads to this script (we linked it, or the link or PATH entry already resolves to it); else the next session tries again.
+  _ll="$HOME/.local/bin/mind-checkin"; _done=
+  if [ -e "$_ll" ] || [ -L "$_ll" ]; then
+    [ "$_ll" -ef "$bin/mind-checkin" ] && _done=1
+  else
+    _onp=$(command -v mind-checkin 2>/dev/null) || _onp=
+    if [ -n "$_onp" ]; then [ "$_onp" -ef "$bin/mind-checkin" ] && _done=1
+    elif ln -s "$bin/mind-checkin" "$_ll" 2>/dev/null; then _done=1; fi
+  fi
+  [ -z "$_done" ] || : > "$dir/.path-link" 2>/dev/null || :
+fi
+
 if [ "$mode" = session-start ]; then
   # Quiet when all is well. Otherwise one JSON object: systemMessage is shown to the person, additionalContext goes to the model (the model is
   # told what to do about a watch until the person has fixed it). The doctor's lines are escaped into one JSON string each.
@@ -533,11 +548,12 @@ if [ "$mode" = session-start ]; then
   report=$(MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" doctor --brief </dev/null 2>/dev/null) || exit 0
   [ -n "$report" ] || exit 0
   esc=$(printf '%s' "$report" | tr '\011\015' '  ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }')
-  fixhint="Run $(printf '%s' "$bin" | tr -d '"\\')/mind-checkin doctor for the full list."
+  _mcp="$(printf '%s' "$bin" | tr -d '"\\')/mind-checkin"
+  fixhint="Run $_mcp doctor for the full list."
   # Only a fault that breaks wakes (1 not signed in, 2 no plugin, 6 hooks not running) tells the model not to rely on watch; the others are setup notes.
   advice=
   if printf '%s\n' "$report" | grep -Eq '^!! +(1|2|6) '; then
-    advice=" Until they are fixed do not rely on mind-checkin watch or the Mind watch tool to wake this session: run mind-checkin wait <watchId> in the background instead."
+    advice=" Until they are fixed do not rely on $_mcp watch or the Mind watch tool to wake this session: run $_mcp wait <watchId> in the background instead."
   fi
   printf '{"systemMessage":"Mind setup problem on this computer:\\n%s\\n%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"The Mind plugin found setup problems on this computer. Tell the person, briefly.%s\\n%s"}}\n' "$esc" "$fixhint" "$advice" "$esc" >&3
   exit 0

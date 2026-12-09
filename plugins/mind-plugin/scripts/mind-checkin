@@ -866,7 +866,7 @@ cmd_login() {
     esac
   done
   origin=$(origin_of "${url:-${MIND_URL:-}}")
-  origin_ok "$origin" || die "say which Mind, with https: mind-checkin login --url https://your-mind.example (or set MIND_URL)"
+  origin_ok "$origin" || die "say which Mind, with https: $dir/bin/mind-checkin login --url https://your-mind.example (or set MIND_URL)"
   command -v curl >/dev/null 2>&1 || die "curl is needed and was not found"
   # BT16: by default ask for messages to your sessions too; the consent page says so. --checkin-only keeps the old, narrower grant.
   asked=$RELAY_SCOPE
@@ -972,7 +972,7 @@ cmd_link() {
   elif [ "$(grep -c . "$TMP/origins")" = 1 ]; then
     origin=$(cat "$TMP/origins")
   else
-    die "signed in to several Minds ($(tr '\n' ' ' < "$TMP/origins")). Say which: mind-checkin link --url ORIGIN"
+    die "signed in to several Minds ($(tr '\n' ' ' < "$TMP/origins")). Say which: $dir/bin/mind-checkin link --url ORIGIN"
   fi
   resolve_names "$origin" "$server"
   if [ -z "$NAMES" ]; then warn_no_servers "$origin"; exit 1; fi
@@ -1109,7 +1109,7 @@ no_relay_platform() {
   ! command -v nc >/dev/null 2>&1
 }
 stamp() { _sv=0; [ -f "$1" ] && read -r _sv < "$1"; num "$_sv"; } # the epoch in a stamp file, 0 when there is none
-NOWAKE_TAIL='wakes use: mind-checkin wait <id> (run in the background)'
+NOWAKE_TAIL="wakes use: $dir/bin/mind-checkin wait <id> (run in the background)"
 
 # 0 when THIS session waits on something a relay would wake it for: an open watch (W with no D), an open Mind job (an id on a J line with
 # no D line), or a followed or bound task. Mirrors what makes the hook start a relay, minus entries that are already closed.
@@ -1202,7 +1202,7 @@ session_checks() {
 cmd_here() {
   if [ -z "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ]; then
     if [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
-      printf 'not live: Antigravity session (no Claude relay socket); use mind-checkin watch job <id> + background mind-checkin wait <watchId> (0 tokens).\n'
+      printf 'not live: Antigravity session (no Claude relay socket); use %s/bin/mind-checkin watch job <id> + background %s/bin/mind-checkin wait <watchId> (0 tokens).\n' "$dir" "$dir"
       return 0
     fi
     printf 'unknown: CLAUDE_CODE_MESSAGING_SOCKET is not set here, so this session cannot tell. Use wait_for_jobs.\n'
@@ -1482,7 +1482,7 @@ cmd_doctor() {
   machine_check_path
   machine_check_mind_url
   plugin_current_check ${brief:+brief}
-  if hello_on; then chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 13 ok hello "off: sessions send the folder name only (turn on: mind-checkin hello on)"; fi
+  if hello_on; then chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 13 ok hello "off: sessions send the folder name only (turn on: $dir/bin/mind-checkin hello on)"; fi
   # the report
   if [ -n "$brief" ]; then awk -F"$TAB" '$2 == "!!"' "$TMP/checks" > "$TMP/shown"; else cp "$TMP/checks" "$TMP/shown"; fi
   if [ "$fmt" = json ]; then
@@ -1575,7 +1575,7 @@ cmd_status() {
       if [ "$test_it" = 1 ]; then probe "$o"; fi
     done < "$TMP/origins"
   else
-    printf '!!  Not signed in. Run: mind-checkin login --url https://your-mind.example\n'
+    printf '!!  Not signed in. Run: %s/bin/mind-checkin login --url https://your-mind.example\n' "$dir"
     if [ "$plugin" = 1 ] && [ "$conn" = 0 ]; then
       printf 'Claude Code hooks: PostToolUse and Stop come from the plugin (%s)\n' "$PLUGIN_KEY"
     else
@@ -1723,15 +1723,19 @@ cmd_install() {
   rm -f "$dir"/relays/*.misses 2>/dev/null
   printf 'Installed to %s and added the PostToolUse and Stop hooks to %s.\n' "$dir/bin" "$sp"
   # The connect script signs in right after this, so it has no next step to name.
-  [ -n "${MIND_CHECKIN_CONNECTING:-}" ] || printf 'Next: mind-checkin login --url https://your-mind.example\n'
+  [ -n "${MIND_CHECKIN_CONNECTING:-}" ] || printf 'Next: %s/bin/mind-checkin login --url https://your-mind.example\n' "$dir"
 }
 
 cmd_uninstall() {
   launcher_unload
   edit_settings uninstall
   # A running relay ends on its own when the session does; with its script gone nothing new starts.
+  # MO6: the PATH link the plugin's hook made, only when it points at this folder's script.
+  _ll="$HOME/.local/bin/mind-checkin"
+  if [ -L "$_ll" ] && [ "$(resolve "$_ll")" = "$(resolve "$dir/bin/mind-checkin")" ]; then rm -f "$_ll"; fi
+  rm -f "$dir/.path-link"
   for f in mind-checkin "$MARKER" mind-checkin-settings.awk mind-relay mind-launcher; do rm -f "$dir/bin/$f"; done
-  printf 'Removed the hook from %s and the files from %s. Sign-in is kept; run `mind-checkin logout` to forget it.\n' "$(settings_path)" "$dir/bin"
+  printf 'Removed the hook from %s and the files from %s. Sign-in is kept; run `%s/bin/mind-checkin logout` to forget it.\n' "$(settings_path)" "$dir/bin" "$dir"
 }
 
 # ---------------------------------------------------------------- launcher (FS6-FS7)
@@ -1837,7 +1841,7 @@ cmd_launcher() {
       if [ -z "$_r" ]; then _r=$(repo_of_url "$(git -C "$_p" remote get-url origin 2>/dev/null)"); [ -n "$_r" ] || die "give owner/name"; fi
       launcher_add "$_r" "$_p" ;;
     list)
-      if [ -s "$(repos_file)" ]; then cat "$(repos_file)"; else printf 'No repos yet. Add one: mind-checkin launcher add owner/name /path/to/checkout\n'; fi ;;
+      if [ -s "$(repos_file)" ]; then cat "$(repos_file)"; else printf 'No repos yet. Add one: %s/bin/mind-checkin launcher add owner/name /path/to/checkout\n' "$dir"; fi ;;
     remove)
       [ -n "${1:-}" ] || die "give owner/name"
       repo_name_ok "$1" || die "the repo must look like owner/name"
@@ -1860,9 +1864,9 @@ launcher_test() {
     *) die "usage: mind-checkin launcher test [--mode bg|code-mode]" ;;
   esac
   _c=$(rd "$dir/launcher-claude" | head -n 1)
-  [ -n "$_c" ] && [ -x "$_c" ] || die "no recorded claude. Run: mind-checkin install --launcher"
+  [ -n "$_c" ] && [ -x "$_c" ] || die "no recorded claude. Run: $dir/bin/mind-checkin install --launcher"
   _lp=$(rd "$dir/launcher-path" | head -n 1)
-  [ -n "$_lp" ] || die "no recorded PATH. Run: mind-checkin install --launcher"
+  [ -n "$_lp" ] || die "no recorded PATH. Run: $dir/bin/mind-checkin install --launcher"
   for _t in gh git node; do
     if env -i HOME="$HOME" USER="${USER:-}" PATH="$_lp" /bin/sh -c "command -v $_t" >/dev/null 2>&1; then printf 'ok  %s is on the launcher PATH\n' "$_t"; else printf '!!  %s is NOT on the launcher PATH (%s). A session would not find it.\n' "$_t" "$_lp"; fi
   done
@@ -1876,7 +1880,7 @@ launcher_test() {
       else printf '!!  launcher repo %s: %s is missing or unreadable\n' "$_rn" "$_rp"; fi
     done < "$(repos_file)"
   fi
-  if [ -z "$_rdir" ]; then _rdir=$HOME; _rname=; printf '!!  no readable launcher repo is listed; testing in %s instead (mind-checkin launcher add owner/name /path)\n' "$HOME"; fi
+  if [ -z "$_rdir" ]; then _rdir=$HOME; _rname=; printf '!!  no readable launcher repo is listed; testing in %s instead (%s/bin/mind-checkin launcher add owner/name /path)\n' "$HOME" "$dir"; fi
   if [ "$_mode" = code-mode ]; then launcher_test_terminal "$_c" "$_lp" "$_rdir"; return 0; fi
   # To a file, not a pipe: a daemon that keeps the pipe open would hang the capture.
   init_tmp
@@ -1925,12 +1929,12 @@ launcher_status() {
     [ -s "${_od}launcher/refresh" ] || continue
     _any=1
     _bo=$(num "$(rd "${_od}launcher/backoff_until")")
-    if [ "$_bo" -gt "$(now)" ]; then printf '!!  launcher (%s): paused, the server refused the refresh. Fix: mind-checkin install --launcher\n' "$(rd "${_od}origin")"; else printf 'ok  launcher (%s): signed in (%s)\n' "$(rd "${_od}origin")" "$(stored_scope "${_od}launcher")"; fi
+    if [ "$_bo" -gt "$(now)" ]; then printf '!!  launcher (%s): paused, the server refused the refresh. Fix: %s/bin/mind-checkin install --launcher\n' "$(rd "${_od}origin")" "$dir"; else printf 'ok  launcher (%s): signed in (%s)\n' "$(rd "${_od}origin")" "$(stored_scope "${_od}launcher")"; fi
   done
   [ -n "$_any" ] || return 0
   _n=0; [ ! -s "$(repos_file)" ] || _n=$(grep -c . "$(repos_file)")
-  if [ "$_n" -gt 0 ]; then printf 'ok  launcher repos: %s (mind-checkin launcher list)\n' "$_n"; else printf '!!  launcher repos: none. Fix: mind-checkin launcher add owner/name /path\n'; fi
-  if [ -f "$(plist_dir)/$LABEL.plist" ]; then printf 'ok  launcher agent: %s\n' "$(plist_dir)/$LABEL.plist"; else printf '!!  launcher agent: not installed. Fix: mind-checkin install --launcher\n'; fi
+  if [ "$_n" -gt 0 ]; then printf 'ok  launcher repos: %s (%s/bin/mind-checkin launcher list)\n' "$_n" "$dir"; else printf '!!  launcher repos: none. Fix: %s/bin/mind-checkin launcher add owner/name /path\n' "$dir"; fi
+  if [ -f "$(plist_dir)/$LABEL.plist" ]; then printf 'ok  launcher agent: %s\n' "$(plist_dir)/$LABEL.plist"; else printf '!!  launcher agent: not installed. Fix: %s/bin/mind-checkin install --launcher\n' "$dir"; fi
   _pa=$(num "$(rd "$dir/launcher.polled-at" | head -n 1)")
   if [ "$_pa" -gt 0 ] && [ $(( $(now) - _pa )) -le 120 ]; then printf 'ok  launcher: polled the Mind %s\n' "$(ago "$_pa")"; else printf '!!  launcher: has not polled in the last 2 minutes (see ~/.cache/mind/launcher.log)\n'; fi
 }
@@ -1998,8 +2002,8 @@ install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (
     lc_bootout_gone "$LABEL"
     lc_bootstrap "$_pf" || die "launchctl could not load $_pf"
   fi
-  printf 'Launcher installed: %s\nclaude: %s\nNext: mind-checkin launcher add owner/name /path/to/checkout (for each repo), then mind-checkin launcher test.\n' "$_pf" "$_cl"
-  [ -z "${2:-}" ] || printf 'The launcher will not update itself (--no-auto-update). Update it with: mind-checkin install --launcher\n'
+  printf 'Launcher installed: %s\nclaude: %s\nNext: %s/bin/mind-checkin launcher add owner/name /path/to/checkout (for each repo), then %s/bin/mind-checkin launcher test.\n' "$_pf" "$_cl" "$dir" "$dir"
+  [ -z "${2:-}" ] || printf 'The launcher will not update itself (--no-auto-update). Update it with: %s/bin/mind-checkin install --launcher\n' "$dir"
   launcher_trust_line
 }
 # Names the launcher repo folders Claude Code has not trusted yet (~/.claude.json projects[path].hasTrustDialogAccepted).
@@ -2084,12 +2088,12 @@ watch_origin() {
   _want=${1:-${MIND_URL:-}}
   if [ -n "$_want" ]; then
     _want=$(origin_of "$_want")
-    grep -qxF -- "$_want" "$TMP/wo" || die "no relay sign-in for $_want. Run: mind-checkin login --url $_want"
+    grep -qxF -- "$_want" "$TMP/wo" || die "no relay sign-in for $_want. Run: $dir/bin/mind-checkin login --url $_want"
     ORIGIN=$_want
   elif [ "$(grep -c . "$TMP/wo")" = 1 ]; then
     ORIGIN=$(cat "$TMP/wo")
   elif [ ! -s "$TMP/wo" ]; then
-    die "not signed in with a relay token. Run: mind-checkin login --url https://your-mind.example"
+    die "not signed in with a relay token. Run: $dir/bin/mind-checkin login --url https://your-mind.example"
   else
     die "signed in to several Minds ($(tr '\n' ' ' < "$TMP/wo")). Say which: --mind ORIGIN"
   fi
@@ -2099,7 +2103,7 @@ watch_refused() { # HTTP code of a refused call
   case $1 in
     401|403) die "the server refused the sign-in (HTTP $1). A check-in-only sign-in cannot set watches: $(relogin_words Run)" ;;
     404) die "the server does not know this watch (HTTP 404). An older Mind has no watches" ;;
-    429) die "too many watches (HTTP 429). Remove some with: mind-checkin unwatch <id>" ;;
+    429) die "too many watches (HTTP 429). Remove some with: $dir/bin/mind-checkin unwatch <id>" ;;
     000) die "the Mind could not be reached (no answer)" ;;
     *) die "the server said no (HTTP $1)" ;;
   esac
@@ -2117,7 +2121,7 @@ HOOK_FRESH=600
 # scripts/pm-plugin-sync, so any sync of this change is at or above it.
 TICKS_GEN=1796142000
 cmd_watch() {
-  [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin] (a regular wake: mind-checkin watch time every:30m --until 1d)"
+  [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin] (a regular wake: $dir/bin/mind-checkin watch time every:30m --until 1d)"
   kind=$1; target=$2; shift 2
   until=; note=; task=; wmind=
   while [ $# -gt 0 ]; do
@@ -2164,7 +2168,7 @@ cmd_watch() {
   sock_key || :
   # At most 20 open watch ids a session: refuse the 21st rather than drop the oldest.
   if { [ -n "$wsid" ] || [ -n "$HK" ]; } && [ "$(open_watch_ids "$wsid" "$HK" | grep -c .)" -ge 20 ]; then
-    die "this session already holds 20 open watches. Remove one with: mind-checkin unwatch <id>. For a regular wake use one repeating watch: mind-checkin watch time every:30m --until 1d"
+    die "this session already holds 20 open watches. Remove one with: $dir/bin/mind-checkin unwatch <id>. For a regular wake use one repeating watch: $dir/bin/mind-checkin watch time every:30m --until 1d"
   fi
   # BT53: a relay older than the repeating watch would never wake on a tick (it would be woken in a loop or not at all): refuse before anything is set.
   # No relay yet (the first watch of a session with no binding starts one from the installed scripts, which are this version) is let through.
