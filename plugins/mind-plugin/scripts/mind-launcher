@@ -581,7 +581,7 @@ handle_investigate() {
   fi
   repo=$2; mindid=$3; num=$4; n=$5; kind=$6; mode=$7; key=$8
   take "$lid" || { log "launch $lid: take lost"; return 0; }
-  rpath=$(awk -F"$TAB" -v r="$repo" '$1 == r { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
+  rpath=$(awk -F"$TAB" -v r="$repo" 'tolower($1) == tolower(r) { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
   case $rpath in /*) ;; *) rpath= ;; esac
   if [ -z "$rpath" ] || [ ! -d "$rpath" ]; then fail_launch "$lid" no-repo; return 0; fi
   if [ "$kind" = todo ]; then lock="$cache/launch-locks/iv_${mindid}_${num}_$n"; else lock="$cache/launch-locks/iv_${mindid}_$num"; fi
@@ -627,7 +627,7 @@ sweep_todo_locks() {
     [ -z "$_sx" ] && repo_ok "$_sr" && num6_ok "$_sn" && attempt_ok "$_sa" || continue
     _sm=${_lf##*/}
     case $_sm in "iv_"*"_${_sn}_${_sa}") _sm=${_sm#iv_}; _sm=${_sm%"_${_sn}_${_sa}"}; uuid_ok "$_sm" || continue ;; *) continue ;; esac
-    _rp=$(awk -F"$TAB" -v r="$_sr" '$1 == r { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
+    _rp=$(awk -F"$TAB" -v r="$_sr" 'tolower($1) == tolower(r) { print $2; exit }' "$dir/launcher-repos" 2>/dev/null)
     case $_rp in /*) ;; *) _rp= ;; esac
     if [ -n "$_rp" ] && [ -d "$_rp" ] && [ -e "$_rp/.claude/worktrees/mind-investigate-$_sn-$_sa" ]; then
       git -C "$_rp" worktree remove "$_rp/.claude/worktrees/mind-investigate-$_sn-$_sa" >/dev/null 2>&1 </dev/null

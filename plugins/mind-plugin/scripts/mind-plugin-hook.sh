@@ -19,7 +19,7 @@
 #     `mind-checkin watch` from a subagent (a wake reaches only the top-level session).
 #   - `session-start` (startup, resume, clear, compact) stamps hook-at too, copies like `post`, then runs `mind-checkin doctor --brief` and prints
 #     {"systemMessage", "hookSpecificOutput":{"additionalContext"}} only when a check failed.
-#   - `session-start` on macOS also writes the SJ4 session record (~/.config/mind/sessions/<session_id>), read by the launcher's focus line (SJ8).
+#   - `session-start` on macOS also writes the SJ4 session record (~/.config/mind/sessions/<session_id>), read by the launcher's focus line (SJ8), and registers the main worktree in launcher-repos when the launcher is signed in and the Mind lists the repo (MO8).
 #   - `mind-tool` (SJ1, PreToolUse on the Mind's tools that take `session`) keeps fd 3 and answers there with the tool input plus the real
 #     `session`; it exits before the copy step below and before the installed hook, and never fails a call.
 #   - `stop` (IG11) keeps fd 3 too: the installed hook's ask check may print {"decision":"block",...} there. That hook closes fd 3 for every relay it starts.
@@ -74,9 +74,11 @@ sj_path_ok() { # absolute, no control character (bytes above 0x7f are fine), at 
   [ "$(printf '%s' "$1" | LC_ALL=C tr -d '\001-\037\177' | wc -c | tr -d ' ')" = "$(printf '%s' "$1" | wc -c | tr -d ' ')" ]
 }
 sj_uuid_ok() { case $1 in ????????-????-????-????-????????????) ;; *) return 1 ;; esac; case $1 in *[!0-9A-Fa-f-]*) return 1 ;; esac; return 0; }
+IS_DARWIN=; SS_IN=
 sj_record() {
   [ ! -t 0 ] || return 0
   _in=$(head -c 65536) || return 0
+  SS_IN=$_in
   _sid=$(printf '%s' "$_in" | sed -n 's/.*"session_id" *: *"\([0-9A-Fa-f-]\{36\}\)".*/\1/p' | head -n 1 | tr 'A-F' 'a-f')
   sj_uuid_ok "$_sid" || return 0
   _cwd=$(printf '%s' "$_in" | sed -n 's/.*"cwd" *: *"\(\/[^"\\]*\)".*/\1/p' | head -n 1)
@@ -127,7 +129,7 @@ sj_record() {
   find "$_d" -type f -mtime +30 -exec rm -f {} + 2>/dev/null
   return 0
 }
-if [ "$mode" = session-start ] && [ "$(uname -s 2>/dev/null)" = Darwin ]; then sj_record; fi
+if [ "$mode" = session-start ] && [ "$(uname -s 2>/dev/null)" = Darwin ]; then IS_DARWIN=1; sj_record; fi
 if [ "$mode" = pre ]; then
   input=$(cat) || exit 0
   case $input in *mind-checkin*watch*) ;; *) exit 0 ;; esac
@@ -545,6 +547,21 @@ if [ "$mode" = session-start ]; then
   # Quiet when all is well. Otherwise one JSON object: systemMessage is shown to the person, additionalContext goes to the model (the model is
   # told what to do about a watch until the person has fixed it). The doctor's lines are escaped into one JSON string each.
   [ -f "$bin/mind-checkin" ] || exit 0
+  # MO8: on a Mac where a launcher sign-in exists, register the session's main worktree when the Mind lists its git origin and no live line exists yet.
+  if [ -n "$IS_DARWIN" ]; then
+    _has_l=
+    for _lod in "$dir"/origins/*/; do [ -s "${_lod}launcher/refresh" ] && { _has_l=1; break; }; done
+    if [ -n "$_has_l" ]; then
+      _scwd=
+      if [ -n "$SS_IN" ]; then
+        _scwd=$(printf '%s' "$SS_IN" | LC_ALL=C awk "$_lib"'
+BEGIN{RS="\001"} NR==1{s=$0}
+END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=unesc(strval(s,k));if(!BAD)print v}}' 2>/dev/null) || _scwd=
+      fi
+      [ -n "$_scwd" ] && [ -d "$_scwd" ] || _scwd=.
+      GIT_TERMINAL_PROMPT=0 MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" launcher auto-add "$_scwd" </dev/null >/dev/null 2>&1 3>&- || :
+    fi
+  fi
   report=$(MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" doctor --brief </dev/null 2>/dev/null) || exit 0
   _jesc() { tr '\011\015' '  ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'; }
   esc=$(printf '%s' "$report" | _jesc)
@@ -582,11 +599,11 @@ if [ "$mode" = session-start ]; then
     oesc=$(printf '%s' "$others" | _jesc)
     if [ -n "$offer" ]; then
       _d=$dir; _nl='\n'
-      _this=computer; [ "$(uname -s 2>/dev/null)" != Darwin ] || _this=Mac
+      _this=computer; [ -z "$IS_DARWIN" ] || _this=Mac
       sysmsg="The Mind at $host is not set up on this $_this. If you know this Mind, say \\\"set up the Mind\\\" (or run /mind-plugin:setup)."
       ctx="This computer is not signed in to the Mind at $host, which this repo names. Offer to set it up, and do nothing about it until the person answers. Ask the person once, naming the host: Set up the Mind at $host on this computer? If they do not know that Mind, or say no, stop and do not ask again in this session."
       launch=
-      if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+      if [ -n "$IS_DARWIN" ]; then
         launch=" --launcher"
         ctx="$ctx$_nl$_nl This is a Mac. After a yes to the first question, and BEFORE you start anything, ask a second question, naming the host: Also turn on the launcher? It lets the Mind at $host start Claude Code sessions on this Mac. Only a yes turns it on."
       fi

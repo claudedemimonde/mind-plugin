@@ -199,7 +199,7 @@ access_token() {
   wr "$_d/access_exp" $(( $(now) + $(num "$(jnum expires_in)") ))
   wr "$_d/backoff_until" 0
   [ -z "$_shdr" ] || [ -n "$TSUB" ] || wr "$(odir "$1")/setup-sent" "$_shdr" # PU7: the token route stored these bits
-  save_repos "$_d"
+  save_repos "$(odir "$1")"
   save_gen "$(odir "$1")" # per origin, also for a launcher refresh (TSUB): check 12 reads origins/<o>/gen
   lock_release
   TOKEN=$_access
@@ -1872,8 +1872,22 @@ claude_version_ok() { # "2.1.327 (Claude Code)" is at least 2.1.327
   [ "$_c" -ge 327 ]
 }
 
-# launcher_add REPO PATH: checks the path is a checkout of that repo, then writes the line (replacing an old one).
+# Takes launcher-repos.lock, waiting up to MIND_LOCK_WAIT seconds (default 5). 1 when it stays held.
+launcher_lock() {
+  _lw=$(( ${MIND_LOCK_WAIT:-5} * 5 )); _ln=0
+  while ! lock_take "$dir/launcher-repos.lock"; do
+    _ln=$((_ln + 1)); [ "$_ln" -lt "$_lw" ] || return 1
+    sleep 0.2
+  done
+}
+# launcher_add REPO PATH: under launcher-repos.lock (own subshell, so the lock is always released), then launcher_add_locked.
 launcher_add() {
+  ( HELD_LOCK=; trap 'lock_release' EXIT
+    launcher_lock || die "launcher-repos is busy; try again"
+    launcher_add_locked "$1" "$2" )
+}
+# launcher_add_locked REPO PATH: checks the path is a checkout of that repo, then writes the line (replacing an old one). The caller holds the lock.
+launcher_add_locked() {
   _r=$1; _p=$2
   repo_name_ok "$_r" || die "the repo must look like owner/name"
   case $_p in /*) ;; *) die "the path must be absolute" ;; esac
@@ -1891,6 +1905,74 @@ launcher_add() {
   printf 'Added %s -> %s\n' "$_r" "$_top"
 }
 
+# 0 when launcher-repos already lists REPO ($1) at a path that still exists on disk.
+launcher_repo_live() {
+  _lf=$(repos_file)
+  [ -s "$_lf" ] || return 1
+  _ep=$(awk -F"$TAB" -v r="$1" 'tolower($1) == tolower(r) { print $2; exit }' "$_lf" 2>/dev/null)
+  case $_ep in /*) [ -d "$_ep" ] ;; *) return 1 ;; esac
+}
+
+# MO8: on a Mac with a launcher sign-in, register the main worktree of CWD ($1) when a launcher-signed-in Mind lists its git origin
+# and no live line for that repo exists yet. Local only (no network), reuses launcher_add, and never fails.
+launcher_auto_add() {
+  [ "$(uname -s 2>/dev/null)" = Darwin ] || return 0
+  _want=; _wdir=
+  if [ -n "${MIND_URL:-}" ]; then
+    _mu=$(origin_of "$MIND_URL")
+    origin_ok "$_mu" || return 0
+    _want=$_mu; _wdir=$(odir "$_want")
+  fi
+  _any_l=
+  for _od in "$dir"/origins/*/; do
+    [ -s "${_od}launcher/refresh" ] || continue
+    if [ -n "$_want" ]; then
+      _oo=$(rd "${_od}origin" | head -n 1)
+      if [ -n "$_oo" ]; then [ "$_oo" = "$_want" ] || continue
+      else [ "${_od%/}" = "$_wdir" ] || continue; fi
+    fi
+    _any_l=1; break
+  done
+  [ -n "$_any_l" ] || return 0
+  _acwd=${1:-.}
+  [ -d "$_acwd" ] || return 0
+  _gc=$(GIT_TERMINAL_PROMPT=0 git -C "$_acwd" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  [ "${_gc##*/}" = .git ] || return 0
+  _main=${_gc%/.git}
+  [ -n "$_main" ] && [ -d "$_main" ] || return 0
+  _url=$(GIT_TERMINAL_PROMPT=0 git -C "$_main" remote get-url origin 2>/dev/null) || return 0
+  _r=$(repo_of_url "$_url")
+  [ -n "$_r" ] && repo_name_ok "$_r" || return 0
+  _r=$(printf '%s' "$_r" | tr 'A-Z' 'a-z')
+  _listed=
+  for _od in "$dir"/origins/*/; do
+    [ -s "${_od}launcher/refresh" ] || continue
+    if [ -n "$_want" ]; then
+      _oo=$(rd "${_od}origin" | head -n 1)
+      if [ -n "$_oo" ]; then [ "$_oo" = "$_want" ] || continue
+      else [ "${_od%/}" = "$_wdir" ] || continue; fi
+    fi
+    if [ -e "${_od}repos" ]; then _rf="${_od}repos"
+    elif [ -e "${_od}launcher/repos" ]; then _rf="${_od}launcher/repos"
+    elif [ -z "$_want" ]; then _rf="$dir/repos"
+    else continue; fi
+    if [ -s "$_rf" ] && awk -v r="$_r" '{ for (i = 1; i <= NF; i++) if (tolower($i) == tolower(r)) { f = 1; exit } } END { exit !f }' "$_rf" 2>/dev/null; then
+      _listed=1; break
+    fi
+  done
+  [ -n "$_listed" ] || return 0
+  [ ! -e "$(repos_file)" ] || [ -f "$(repos_file)" ] || return 0
+  launcher_repo_live "$_r" && return 0
+  (
+    HELD_LOCK=
+    trap cleanup EXIT
+    launcher_lock || exit 0
+    launcher_repo_live "$_r" && exit 0
+    launcher_add_locked "$_r" "$_main"
+  ) >/dev/null 2>&1 || :
+  return 0
+}
+
 cmd_launcher() {
   sub=${1:-}
   [ $# -eq 0 ] || shift
@@ -1900,13 +1982,16 @@ cmd_launcher() {
       if [ -z "$_p" ]; then _p=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a checkout, or give a path"; fi
       if [ -z "$_r" ]; then _r=$(repo_of_url "$(git -C "$_p" remote get-url origin 2>/dev/null)"); [ -n "$_r" ] || die "give owner/name"; fi
       launcher_add "$_r" "$_p" ;;
+    auto-add) launcher_auto_add "${1:-.}" ;;
     list)
       if [ -s "$(repos_file)" ]; then cat "$(repos_file)"; else printf 'No repos yet. Add one: %s/bin/mind-checkin launcher add owner/name /path/to/checkout\n' "$dir"; fi ;;
     remove)
       [ -n "${1:-}" ] || die "give owner/name"
       repo_name_ok "$1" || die "the repo must look like owner/name"
       [ -f "$(repos_file)" ] || die "no repos are listed"
-      awk -F"$TAB" -v r="$1" 'tolower($1) != tolower(r)' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)"
+      ( HELD_LOCK=; trap 'lock_release' EXIT
+        launcher_lock || die "launcher-repos is busy; try again"
+        awk -F"$TAB" -v r="$1" 'tolower($1) != tolower(r)' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)" ) || exit 1
       printf 'Removed %s\n' "$1" ;;
     test) launcher_test "$@" ;;
     *) die "usage: mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test [--mode bg|code-mode]" ;;
