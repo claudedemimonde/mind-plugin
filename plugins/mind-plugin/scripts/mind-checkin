@@ -954,7 +954,8 @@ login_store() {
   fi
   probe "$origin"
   # MO4: setup on a plugin computer never edits ~/.claude/settings.json, and says nothing of hooks (the plugin holds them).
-  [ -n "$SETUP_PLUGIN" ] || default_mind_url "$origin"
+  # (setup saves the default itself, stp_default, as its own checklist line, also on a plugin computer.)
+  [ -n "$SETUP_PLUGIN" ] || [ -n "$SETUP" ] || default_mind_url "$origin"
   [ -n "$SETUP" ] || printf 'Claude Code loads hooks at startup, so check-ins begin in your next session, or now through /hooks.\n'
   [ -n "$SETUP" ] || printf 'To test it for real: start a new Claude Code session, have it report on a task, then run\n  %s/bin/mind-checkin status\nor open Build.\n' "$dir"
 }
@@ -2226,9 +2227,31 @@ stp_launcher() {
   fi
   launcher_trust_line
 }
+# Lead ruling (MO4): the Mind's address, once, as the user-level default env.MIND_URL, only when no MIND_URL is set anywhere (environment, user settings, this repo's settings), also on a plugin computer. default_mind_url never overwrites a value.
+stp_default() {
+  STP_DMU=   # the MIND_URL the final doctor may use: never a value that was not already, or just now made, the default
+  [ -z "${MIND_URL:-}" ] || return 0
+  _top=$(git rev-parse --show-toplevel 2>/dev/null) || _top=
+  if [ -n "$_top" ]; then
+    for _rf in "$_top/.claude/settings.json" "$_top/.claude/settings.local.json"; do
+      grep -q '"MIND_URL"' "$_rf" 2>/dev/null || continue
+      # the repo names a Mind: nothing is written; the doctor judges it only when it is the Mind just signed in to
+      _rv=$(tr -d '\n' < "$_rf" | sed -n 's/.*"MIND_URL" *: *"\([^"]*\)".*/\1/p')
+      [ "$(origin_of "$_rv")" != "$1" ] || STP_DMU=$1
+      return 0
+    done
+  fi
+  _dd=$(default_mind_url "$1" 2>&1)
+  case $_dd in
+    "Set env.MIND_URL="*) STP_DMU=$1; stp_say ok "default Mind" "Mind address saved as your default: ${1#*://}" ;;
+    '') STP_DMU=$(tr -d '\n' < "$(settings_path)" 2>/dev/null | sed -n 's/.*"MIND_URL" *: *"\([^"]*\)".*/\1/p') ;; # the user's own default, as sessions see it
+    *) stp_say skipped "default Mind" "not saved: $(printf '%s' "$_dd" | head -n 1)" ;;
+  esac
+}
 # Step 6.
 stp_doctor() {
-  _dr=$(cmd_doctor --brief 2>&1)
+  # Setup runs in a plain terminal, where env.MIND_URL (the repo's or user's settings, for Claude Code sessions) is absent: the doctor gets what a session would see, never a value of setup's own choosing (STP_DMU).
+  _dr=$(if [ -n "${STP_DMU:-}" ]; then MIND_URL=$STP_DMU; export MIND_URL; fi; cmd_doctor --brief 2>&1)
   if [ -z "$_dr" ]; then stp_say ok doctor "all checks pass"
   else printf '%s\n' "$_dr"; stp_say '!!' doctor "something needs a fix (listed above)"; stp_next "$dir/bin/mind-checkin doctor"; fi
 }
@@ -2334,6 +2357,7 @@ cmd_setup() {
       exit 4
     fi
   fi
+  stp_default "$_o"
   if [ -n "$STP_LAUNCHER" ]; then
     if [ -n "$STP_LSKIP" ]; then stp_say skipped "launcher agent" "skipped: this Mind has no launcher"; else stp_launcher "$_o"; fi
   fi

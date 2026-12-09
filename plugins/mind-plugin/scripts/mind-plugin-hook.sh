@@ -614,7 +614,14 @@ if [ "$mode" = session-start ]; then
     exit 0
   fi
   [ -n "$report" ] || exit 0
-  printf '{"systemMessage":"Mind setup problem on this computer:\\n%s\\n%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"The Mind plugin found setup problems on this computer. Tell the person, briefly.%s\\n%s"}}\n' "$esc" "$fixhint" "$advice" "$esc" >&3
+  # MO3: no MIND_URL and this computer is not signed in to any Mind (check 1): the person gives the address to the setup skill. A line for the person only, nothing for the model to run.
+  lead=
+  # Only when no Mind is signed in at all (no origins/*/refresh); a check-ins-only sign-in keeps the plain setup-problem text.
+  _any=; for _rf in "$dir"/origins/*/refresh; do [ -s "$_rf" ] && _any=1; done
+  if [ -z "${MIND_URL:-}" ] && [ -z "$_any" ] && printf '%s\n' "$report" | grep -Eq '^!! +1 '; then
+    lead="To connect this computer to a Mind, run /mind-plugin:setup <the Mind's address> (the Build page shows it).\\n"
+  fi
+  printf '{"systemMessage":"%sMind setup problem on this computer:\\n%s\\n%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"The Mind plugin found setup problems on this computer. Tell the person, briefly.%s\\n%s"}}\n' "$lead" "$esc" "$fixhint" "$advice" "$esc" >&3
   exit 0
 fi
 [ -f "$bin/mind-checkin-hook.sh" ] || exit 0
