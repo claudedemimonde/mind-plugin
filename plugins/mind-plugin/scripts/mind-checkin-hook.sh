@@ -326,7 +326,7 @@ ask_check() {
     if [ "$_prev" -gt 0 ] || [ $((_t0 - _aa)) -lt 21600 ]; then _this=1; fi
   fi
   [ -z "$_this" ] || return 1
-  printf '%s\n' '{"decision":"block","reason":"You asked a person something but posted nothing to the Mind. Pick one. (1) Small and reversible (under 30 minutes to undo) and you know the answer: do it now, say what you did, and end the turn. (2) Already raised: name its D-number in your message and end the turn. (3) Otherwise post it with raise_decision: kind decide (with options) or do, impact blocked | slowed | nice, goalId = the task of the goal you work on. If the person is chatting with you right now, pass revealAfterMinutes: 15 and withdraw it if they answer here. If you have no Mind tools, say so in one line. Then end the turn."}' >&3 || return 1
+  printf '%s\n' '{"decision":"block","reason":"You asked a person something. (1) Not one of the ask kinds (live players, money, access, cannot be undone, a running job of someone else, legal): do your recommended option now, say what you did and how to undo it, and end the turn. (2) One of those and already raised: name its D-number in your message and end the turn. (3) One of those, not raised: raise_decision with askKind, keep working on everything else. If the person is chatting with you right now, pass revealAfterMinutes: 15 and withdraw it if they answer here. If you have no Mind tools, say so in one line."}' >&3 || return 1
   : > "$dir/sessions/$_as.blocked" 2>/dev/null
   return 0
 }
