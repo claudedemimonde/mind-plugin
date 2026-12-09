@@ -7,6 +7,8 @@
 # (DESIGN.md "Build" BT10-BT17). POSIX sh and curl: no Node, no jq. Works on macOS sh, dash
 # and Git Bash.
 #
+#   mind-checkin setup [--url U] [--launcher|--no-launcher] [--start|--wait]   MO4: one command for a new computer: PATH, sign-in, (Mac, --launcher) the launcher, doctor; safe to re-run;
+#                                              --start does the first half (prints the link and code), --wait the rest (second sign-in needed: exit 4)
 #   mind-checkin install | uninstall         edit ~/.claude/settings.json (only when YOU run this)
 #   mind-checkin login  [--url ORIGIN] [--server NAME] [--checkin-only]
 #   mind-checkin logout [--url ORIGIN] [--server NAME]
@@ -854,17 +856,13 @@ print("error" if r == "busy" else r)
   return 0
 }
 
-cmd_login() {
-  url=; server=; checkin_only=; launcher=
-  while [ $# -gt 0 ]; do
-    case $1 in
-      --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
-      --server) [ $# -ge 2 ] || die "--server needs a value"; server=$2; shift 2 ;;
-      --checkin-only) checkin_only=1; shift ;;
-      --launcher) launcher=1; shift ;;
-      *) die "unknown option $1" ;;
-    esac
-  done
+# The sign-in, in four steps that cmd_login runs together and setup (MO4) runs apart: begin (ask the Mind for a device code), show (print the
+# link and the user code), poll (wait for the Allow), store (check the reply and write the files). They share globals: url, server,
+# checkin_only, launcher in; origin, asked, dc, uc, link, interval, access, refresh, expires, got between. SOFT=1 (setup) makes begin
+# return 1 with LOGIN_CODE set when the Mind refuses to start, instead of dying. LOGIN_AGAIN is what the person is told to run after a dead code.
+SOFT=; LOGIN_CODE=; LOGIN_ERR=; SETUP=; SETUP_PLUGIN=
+LOGIN_AGAIN='Run the connect line again.'
+login_begin() {
   origin=$(origin_of "${url:-${MIND_URL:-}}")
   origin_ok "$origin" || die "say which Mind, with https: $dir/bin/mind-checkin login --url https://your-mind.example (or set MIND_URL)"
   command -v curl >/dev/null 2>&1 || die "curl is needed and was not found"
@@ -874,16 +872,26 @@ cmd_login() {
   cname=Mind+check-in+hook
   if [ -n "$launcher" ]; then asked=$LAUNCHER_SCOPE; cname=Mind+launcher; fi
   req "$origin/auth/oauth/device" "client_name=$cname&scope=$(printf '%s' "$asked" | sed 's/:/%3A/')"
-  [ "$CODE" = 200 ] || die "could not start sign-in with $origin (HTTP $CODE)"
+  if [ "$CODE" != 200 ]; then
+    LOGIN_CODE=$CODE; LOGIN_ERR=$(jstr error | tr -cd 'A-Za-z0-9_.-' | cut -c1-40)
+    [ -z "$SOFT" ] || return 1
+    die "could not start sign-in with $origin (HTTP $CODE)"
+  fi
   dc=$(jstr device_code); uc=$(jstr user_code); link=$(jstr verification_uri_complete)
   interval=$(num "$(jnum interval)")
   tokok "$dc" || die "the server sent a device code that cannot be used"
   case $uc in ''|*[!A-Z0-9-]*) die "the server sent a user code that cannot be shown" ;; esac
   [ "$(origin_of "$link")" = "$origin" ] || die "the server sent a sign-in link that is not on $origin"
   [ "$interval" -ge 1 ] && [ "$interval" -le 30 ] || interval=5
+  return 0
+}
+login_show() {
   printf 'To connect this computer, open:\n  %s\nThe page shows this code, or asks you to type it: %s\nThen press Allow. Allow only a code you started yourself.\n' "$link" "$uc"
   open_url "$link"
-  deadline=$(( $(now) + 300 ))
+}
+# login_poll DEADLINE_EPOCH: waits for the Allow; dies on Deny, an expired code or the deadline.
+login_poll() {
+  deadline=$1
   init_tmp
   sh_hdr=$(setup_header)
   while [ "$(now)" -lt "$deadline" ]; do
@@ -894,13 +902,15 @@ cmd_login() {
       case $(jstr error) in
         authorization_pending) ;;
         slow_down) n=$(num "$(jnum interval)"); if [ "$n" -gt "$interval" ] && [ "$n" -le 60 ]; then interval=$n; else interval=$((interval + 5)); fi ;;
-        expired_token) die "the code expired. Run the connect line again." ;;
+        expired_token) die "the code expired. $LOGIN_AGAIN" ;;
         access_denied) die "you chose Deny, so nothing was connected." ;;
         *) die "sign-in failed ($(jstr error))." ;;
       esac
     fi
   done
-  [ "$CODE" = 200 ] || die "timed out after 5 minutes without an answer. Run the connect line again."
+  [ "$CODE" = 200 ] || die "timed out after 5 minutes without an answer. $LOGIN_AGAIN"
+}
+login_store() {
   access=$(jstr access_token); refresh=$(jstr refresh_token); expires=$(num "$(jnum expires_in)")
   # What came back must be exactly what was asked for, or the narrower check-in token (an older Mind ignores the scope). Never anything else.
   got=$(jstr scope)
@@ -923,6 +933,8 @@ cmd_login() {
     return 0
   fi
   wr "$d/scope" "$got"
+  # M3: a Mind that answers a relay request with the narrower check-in token is as signed in as it will get; setup must not ask again.
+  if [ "$got" != "$asked" ]; then wr "$d/narrow" "$asked"; else rm -f "$d/narrow"; fi
   # The grant first: a person's ~/.claude.json can be slow to read, and it can never be asked for twice.
   wr "$d/refresh" "$refresh"; wr "$d/access" "$access"; wr "$d/access_exp" $(( $(now) + expires )); wr "$d/backoff_until" 0
   resolve_names "$origin" "$server"
@@ -941,9 +953,27 @@ cmd_login() {
     printf 'This Mind did not offer message delivery, so you are signed in for check-ins only.\n'
   fi
   probe "$origin"
-  default_mind_url "$origin"
-  printf 'Claude Code loads hooks at startup, so check-ins begin in your next session, or now through /hooks.\n'
-  printf 'To test it for real: start a new Claude Code session, have it report on a task, then run\n  %s/bin/mind-checkin status\nor open Build.\n' "$dir"
+  # MO4: setup on a plugin computer never edits ~/.claude/settings.json, and says nothing of hooks (the plugin holds them).
+  [ -n "$SETUP_PLUGIN" ] || default_mind_url "$origin"
+  [ -n "$SETUP" ] || printf 'Claude Code loads hooks at startup, so check-ins begin in your next session, or now through /hooks.\n'
+  [ -n "$SETUP" ] || printf 'To test it for real: start a new Claude Code session, have it report on a task, then run\n  %s/bin/mind-checkin status\nor open Build.\n' "$dir"
+}
+
+cmd_login() {
+  url=; server=; checkin_only=; launcher=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
+      --server) [ $# -ge 2 ] || die "--server needs a value"; server=$2; shift 2 ;;
+      --checkin-only) checkin_only=1; shift ;;
+      --launcher) launcher=1; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  login_begin
+  login_show
+  login_poll $(( $(now) + 300 ))
+  login_store
 }
 
 # Signed-in origins, one per line, from the origin files.
@@ -1028,11 +1058,11 @@ PLUGIN_KEY=mind-plugin@project-mind
 PLUGIN_ACTIVE=; PLUGIN_OFF=
 # PP18: the plugin is published under more than one marketplace (mind-plugin@project-mind, mind-plugin@mind), so every key that starts
 # mind-plugin@ counts. Sets PLUGIN_ACTIVE (space separated keys): Claude Code's own record has an entry that applies here (scope user, or a
-# project/local scope whose folder is this one) and no settings file switches it off; PLUGIN_OFF: such an entry that a settings file
+# project/local scope whose folder is this one) and no settings file switches it off; PLUGIN_USER: the active keys installed at user scope (MO14 1c); PLUGIN_OFF: such an entry that a settings file
 # switches off (`false` means "turned off here", not "not installed").
 plugin_scan() {
   init_tmp
-  PLUGIN_ACTIVE=; PLUGIN_OFF=
+  PLUGIN_ACTIVE=; PLUGIN_OFF=; PLUGIN_USER=
   _here=$(pwd -P 2>/dev/null)
   for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
     [ -n "$_c" ] && [ -f "$_c/plugins/installed_plugins.json" ] || continue
@@ -1041,21 +1071,21 @@ plugin_scan() {
       _k=$(printf '%s' "$_l" | sed -n -E 's/^"([^"]*)".*/\1/p')
       case " $PLUGIN_ACTIVE $PLUGIN_OFF " in *" $_k "*) continue ;; esac
       printf '%s' "$_l" | sed -E 's/^[^[]*\[//' | tr '}' '\n' > "$TMP/pents"
-      _pi=1
+      _pi=1; _pu=
       while IFS= read -r _e; do
         _sc=$(printf '%s' "$_e" | sed -n -E 's/.*"scope" *: *"([^"]*)".*/\1/p')
         _pp=$(printf '%s' "$_e" | sed -n -E 's/.*"projectPath" *: *"([^"]*)".*/\1/p')
-        if [ "$_sc" = user ] || { [ -n "$_pp" ] && { [ "$_pp" = "$PWD" ] || [ "$_pp" = "$_here" ]; }; }; then _pi=0; break; fi
+        if [ "$_sc" = user ]; then _pi=0; _pu=1; elif [ -n "$_pp" ] && { [ "$_pp" = "$PWD" ] || [ "$_pp" = "$_here" ]; }; then _pi=0; fi
       done < "$TMP/pents"
       [ "$_pi" = 0 ] || continue
       _off=
       for _f in "$(settings_path)" "$PWD/.claude/settings.json" "$PWD/.claude/settings.local.json"; do
         ! grep -Eq "\"$_k\" *: *false" "$_f" 2>/dev/null || _off=1
       done
-      if [ -n "$_off" ]; then PLUGIN_OFF="$PLUGIN_OFF $_k"; else PLUGIN_ACTIVE="$PLUGIN_ACTIVE $_k"; fi
+      if [ -n "$_off" ]; then PLUGIN_OFF="$PLUGIN_OFF $_k"; else PLUGIN_ACTIVE="$PLUGIN_ACTIVE $_k"; [ -z "$_pu" ] || PLUGIN_USER="$PLUGIN_USER $_k"; fi
     done < "$TMP/pall"
   done
-  PLUGIN_ACTIVE=${PLUGIN_ACTIVE# }; PLUGIN_OFF=${PLUGIN_OFF# }
+  PLUGIN_ACTIVE=${PLUGIN_ACTIVE# }; PLUGIN_OFF=${PLUGIN_OFF# }; PLUGIN_USER=${PLUGIN_USER# }
 }
 # The plugin is active here (see plugin_scan). PLUGIN_KEY becomes the first active key, for messages.
 plugin_installed() {
@@ -1267,13 +1297,15 @@ machine_checks_early() {
       chk 3 ok repo-settings "$_rs lists a Mind marketplace with autoUpdate, enables the plugin and sets env.MIND_URL"
     else
       plugin_mkt
+      # MO14 1c: a person who installed the plugin themselves (user scope) can never fix this file, so for them it is a note, not a fault.
       # D-826: the Mind whose repo list holds this repo; the first signed-in origin only when none does.
       _fo=
       while IFS= read -r _oo; do
         grep -qixF -- "$_slug" "$(odir "$_oo")/repos" 2>/dev/null && { _fo=$_oo; break; }
       done < "$TMP/origins"
       [ -n "$_fo" ] || _fo=$(head -n 1 "$TMP/origins" 2>/dev/null || :)
-      chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$_fo\"} to $_rs"
+      if [ -n "$PLUGIN_USER" ]; then chk 3 -- repo-settings "note: $_rs does not list a Mind marketplace and enable the plugin, so people who clone this repo get no Mind plugin; the plugin is installed on this computer ($PLUGIN_USER, user scope), so nothing is wrong here"
+      else chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$_fo\"} to $_rs"; fi
     fi
   fi
   # 4: the installed scripts are at least as new as the newest plugin's (PU7: a gen compare; an older sibling copy never fails it).
@@ -1697,6 +1729,19 @@ edit_settings() {
   PARTIAL=
 }
 
+# Copies this script's files into $dir/bin (a no-op when it already runs from there).
+install_files() {
+  mkdir -p "$dir/bin" "$dir/sessions" "$dir/stamps" || die "cannot write to $dir"
+  if [ "$here" != "$(cd "$dir/bin" && pwd)" ]; then
+    for f in mind-checkin "$MARKER" mind-checkin-settings.awk mind-relay $([ ! -f "$here/mind-launcher" ] || echo mind-launcher); do
+      cp "$here/$f" "$dir/bin/$f.tmp.$$" && mv -f "$dir/bin/$f.tmp.$$" "$dir/bin/$f" || die "cannot copy $f"
+    done
+    # BT26: the plugin's hook copies its own files when the value recorded here is `connect-line`, so a connect-line run (which just overwrote them) is recorded as one.
+    wr "$dir/bin/.plugin-gen" connect-line
+  fi
+  chmod 755 "$dir/bin/mind-checkin" "$dir/bin/$MARKER" "$dir/bin/mind-relay" "$dir/bin/mind-launcher" 2>/dev/null
+}
+
 cmd_install() {
   want_launcher=; lurl=; no_auto=
   while [ $# -gt 0 ]; do
@@ -1707,15 +1752,7 @@ cmd_install() {
       *) die "unknown option $1" ;;
     esac
   done
-  mkdir -p "$dir/bin" "$dir/sessions" "$dir/stamps" || die "cannot write to $dir"
-  if [ "$here" != "$(cd "$dir/bin" && pwd)" ]; then
-    for f in mind-checkin "$MARKER" mind-checkin-settings.awk mind-relay $([ ! -f "$here/mind-launcher" ] || echo mind-launcher); do
-      cp "$here/$f" "$dir/bin/$f.tmp.$$" && mv -f "$dir/bin/$f.tmp.$$" "$dir/bin/$f" || die "cannot copy $f"
-    done
-    # BT26: the plugin's hook copies its own files when the value recorded here is `connect-line`, so a connect-line run (which just overwrote them) is recorded as one.
-    wr "$dir/bin/.plugin-gen" connect-line
-  fi
-  chmod 755 "$dir/bin/mind-checkin" "$dir/bin/$MARKER" "$dir/bin/mind-relay" "$dir/bin/mind-launcher" 2>/dev/null
+  install_files
   [ -z "$no_auto" ] || [ -n "$want_launcher" ] || die "--no-auto-update goes with --launcher"
   if [ -n "$want_launcher" ]; then install_launcher "$lurl" "$no_auto"; return 0; fi
   edit_settings install
@@ -1734,6 +1771,7 @@ cmd_uninstall() {
   _ll="$HOME/.local/bin/mind-checkin"
   if [ -L "$_ll" ] && [ "$(resolve "$_ll")" = "$(resolve "$dir/bin/mind-checkin")" ]; then rm -f "$_ll"; fi
   rm -f "$dir/.path-link"
+  for _pf3 in .zprofile .bash_profile .bash_login .profile; do stp_unblock "$HOME/$_pf3"; done
   for f in mind-checkin "$MARKER" mind-checkin-settings.awk mind-relay mind-launcher; do rm -f "$dir/bin/$f"; done
   printf 'Removed the hook from %s and the files from %s. Sign-in is kept; run `%s/bin/mind-checkin logout` to forget it.\n' "$(settings_path)" "$dir/bin" "$dir"
 }
@@ -1939,7 +1977,7 @@ launcher_status() {
   if [ "$_pa" -gt 0 ] && [ $(( $(now) - _pa )) -le 120 ]; then printf 'ok  launcher: polled the Mind %s\n' "$(ago "$_pa")"; else printf '!!  launcher: has not polled in the last 2 minutes (see ~/.cache/mind/launcher.log)\n'; fi
 }
 
-install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (LU12)
+launcher_prep() { # the checks before any sign-in; sets _cl (claude) and _lpath (the login shell PATH)
   if [ -z "${MIND_LAUNCHER_NO_LAUNCHCTL:-}" ] && [ "$(uname -s 2>/dev/null)" != Darwin ]; then die "the launcher runs on a Mac (it uses launchd). Nothing was installed."; fi
   [ -f "$dir/bin/mind-launcher" ] || die "mind-launcher was not found next to mind-checkin. Run the connect line again."
   _cl=$(command -v claude 2>/dev/null)
@@ -1952,16 +1990,26 @@ install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (
   for _t in gh node git; do
     env -i PATH="$_lpath" /bin/sh -c "command -v $_t" >/dev/null 2>&1 || printf 'Warning: %s is not on the PATH recorded for the launcher (%s). A launched session would not find it.\n' "$_t" "$_lpath"
   done
-  # Sign in first (exact mind:launcher), unless this origin already has a launcher sign-in.
-  _have=
+}
+launcher_signed_in() { # $1 = --url's value: 0 when this origin (or any, with no url) already has a launcher sign-in
   _want=$(origin_of "${1:-${MIND_URL:-}}")
   for _od in "$dir"/origins/*/; do
     [ -s "${_od}launcher/refresh" ] || continue
-    if [ -z "$_want" ] || [ "$(rd "${_od}origin")" = "$_want" ]; then _have=1; fi
+    if [ -z "$_want" ] || [ "$(rd "${_od}origin")" = "$_want" ]; then return 0; fi
   done
-  if [ -z "$_have" ]; then
+  return 1
+}
+install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (LU12)
+  launcher_prep
+  # Sign in first (exact mind:launcher), unless this origin already has a launcher sign-in.
+  if ! launcher_signed_in "${1:-}"; then
     cmd_login ${1:+--url "$1"} --launcher
   fi
+  launcher_agent "${1:-}" "${2:-}"
+}
+# The agent and what it needs, after the sign-in (setup runs this on its own, MO4 step 3).
+launcher_agent() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update
+  _want=$(origin_of "${1:-${MIND_URL:-}}")
   # The Mind this agent serves is recorded in the plist (MIND_URL), so a second launcher sign-in is never picked by accident.
   _lorigin=$_want
   if [ -z "$_lorigin" ]; then
@@ -1978,8 +2026,8 @@ install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (
   if [ -f "$HOME/.claude/settings.json" ] && grep -q '"defaultMode" *: *"bypassPermissions"' "$HOME/.claude/settings.json" 2>/dev/null; then
     printf 'Warning: ~/.claude/settings.json sets defaultMode to bypassPermissions, so every session the launcher starts will run with no permission prompts.\n'
   fi
-  # Seed the repo list with the checkout this runs in, when there is one.
-  if _top=$(git rev-parse --show-toplevel 2>/dev/null); then
+  # Seed the repo list with the checkout this runs in, when there is one (setup does this itself, MO4 step 4, with the main worktree).
+  if [ -z "$SETUP" ] && _top=$(git rev-parse --show-toplevel 2>/dev/null); then
     _r=$(repo_of_url "$(git remote get-url origin 2>/dev/null)")
     if [ -n "$_r" ]; then ( launcher_add "$_r" "$_top" ) || :; fi
   fi
@@ -2002,6 +2050,7 @@ install_launcher() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update (
     lc_bootout_gone "$LABEL"
     lc_bootstrap "$_pf" || die "launchctl could not load $_pf"
   fi
+  [ -z "$SETUP" ] || return 0
   printf 'Launcher installed: %s\nclaude: %s\nNext: %s/bin/mind-checkin launcher add owner/name /path/to/checkout (for each repo), then %s/bin/mind-checkin launcher test.\n' "$_pf" "$_cl" "$dir" "$dir"
   [ -z "${2:-}" ] || printf 'The launcher will not update itself (--no-auto-update). Update it with: %s/bin/mind-checkin install --launcher\n' "$dir"
   launcher_trust_line
@@ -2022,6 +2071,275 @@ console.log(process.argv.slice(1).filter(p=>!(t&&t[p]&&t[p].hasTrustDialogAccept
   fi
   if [ -n "$_tp" ]; then printf 'Open claude once in these folders and accept the trust prompt: %s.\n' "$_tp"
   else printf 'First, open claude once in each repo folder and accept the trust prompt.\n'; fi
+}
+
+# ---------------------------------------------------------------- setup (MO4)
+
+# One command for a new computer, in order, safe to re-run: 1 PATH, 2 device sign-in, 3-5 the launcher (only with --launcher, on a Mac), 6 doctor.
+# --start does 1-2a and exits; --wait does 2b-6; plain setup does all. The pending sign-in lives in $dir/pending-signin/<origin key> (mode 600).
+PATH_BEGIN='# >>> mind >>>'
+PATH_END='# <<< mind <<<'
+STP_NEXT=; STP_FAIL=; STP_FLAGS=; STP_LAUNCHER=; STP_LSKIP=
+stp_say() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$TMP/stp"; if [ "$1" = '!!' ]; then STP_FAIL=1; fi; return 0; } # STATUS (ok, !!, skipped) NAME DETAIL
+stp_next() { [ -n "$STP_NEXT" ] || STP_NEXT=$1; }
+stp_cmd() { printf '%s/bin/mind-checkin setup%s%s' "$dir" "${1:+ $1}" "$STP_FLAGS"; } # the absolute command to run again
+stp_print() {
+  printf '\nSetup:\n'
+  awk -F"$TAB" '{ printf "  %-8s %s: %s\n", $1, $2, $3 }' "$TMP/stp"
+  [ -z "$STP_NEXT" ] || printf 'Next: %s\n' "$STP_NEXT"
+}
+stp_end() { stp_print; if [ -n "$STP_FAIL" ]; then exit 1; fi; exit 0; }
+# The profile file MO6 puts its block in for this shell; nothing for a shell it does not know.
+stp_profile() {
+  case ${SHELL:-} in
+    */zsh) printf '%s/.zprofile' "$HOME" ;;
+    */bash)
+      for _pf1 in .bash_profile .bash_login .profile; do
+        if [ -f "$HOME/$_pf1" ]; then printf '%s/%s' "$HOME" "$_pf1"; return 0; fi
+      done
+      printf '%s/.bash_profile' "$HOME" ;;
+  esac
+  return 0
+}
+# Step 1 (MO6): ~/.local/bin/mind-checkin links to the installed script; when ~/.local/bin is not on the login shell's PATH, one marked block in the profile.
+stp_path() {
+  _me="$dir/bin/mind-checkin"
+  _first=$(command -v mind-checkin 2>/dev/null) || _first=
+  if [ -n "$_first" ]; then
+    _fr=$(resolve "$_first"); _fd=$(cd "${_fr%/*}" 2>/dev/null && pwd -P)
+    if [ -n "$_fd" ] && [ "$_fd/${_fr##*/}" = "$(cd "$dir/bin" 2>/dev/null && pwd -P)/mind-checkin" ]; then stp_say ok PATH "mind-checkin is on PATH ($_first)"
+    else stp_say skipped PATH "another mind-checkin leads PATH ($_first), so nothing was changed; use $_me"; fi
+    return 0
+  fi
+  _lb="$HOME/.local/bin"; _ll="$_lb/mind-checkin"
+  if [ -L "$_ll" ] && [ "$(resolve "$_ll")" = "$(resolve "$_me")" ]; then :
+  elif [ -e "$_ll" ] || [ -L "$_ll" ]; then stp_say skipped PATH "$_ll exists and is not this script, so it was left alone; use $_me"; return 0
+  elif ! { mkdir -p "$_lb" && ln -s "$_me" "$_ll"; } 2>/dev/null; then
+    stp_say '!!' PATH "could not link $_ll (is this session sandboxed?); run in a terminal: $(stp_cmd)"; stp_next "$(stp_cmd)"; return 0
+  fi
+  case ":$(login_path):" in *":$_lb:"*) stp_say ok PATH "linked $_ll, which is on your PATH"; return 0 ;; esac
+  _pf=$(stp_profile)
+  if [ -z "$_pf" ]; then stp_say skipped PATH "linked $_ll, but it is not on your PATH and ${SHELL:-your shell} has no profile this command edits; use $_me"; return 0; fi
+  if grep -qF -- "$PATH_BEGIN" "$_pf" 2>/dev/null; then stp_say ok PATH "$_pf already puts $_lb on PATH (open a new terminal tab)"; return 0; fi
+  # L2: one setup at a time edits the profile (check and append under the lock). L5: a profile that cannot be written is the person's to edit.
+  _hand="add this line to $_pf yourself: export PATH=\"\$HOME/.local/bin:\$PATH\""
+  if ! stp_lock; then stp_say skipped PATH "another setup is writing the profile; run it again in a moment, or $_hand"; return 0; fi
+  if grep -qF -- "$PATH_BEGIN" "$_pf" 2>/dev/null; then lock_release; stp_say ok PATH "$_pf already puts $_lb on PATH (open a new terminal tab)"; return 0; fi
+  _new=; [ -e "$_pf" ] || _new=1
+  if ! ( : >> "$_pf" ) 2>/dev/null; then lock_release; stp_say skipped PATH "could not write $_pf (read-only or sandboxed); $_hand"; return 0; fi
+  {
+    if [ -s "$_pf" ] && [ -n "$(tail -c 1 "$_pf")" ]; then printf '\n'; fi
+    printf '%s\n' "$PATH_BEGIN"
+    if [ -n "$_new" ] && [ "$(basename "$_pf")" = .bash_profile ]; then printf '%s\n' 'if [ -f "$HOME/.profile" ]; then . "$HOME/.profile"; fi'; fi
+    printf '%s\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' "$PATH_END"
+  } >> "$_pf" 2>/dev/null || { lock_release; stp_say skipped PATH "could not write $_pf (read-only or sandboxed); $_hand"; return 0; }
+  lock_release
+  stp_say ok PATH "linked $_ll and added a marked block to $_pf (open a new terminal tab)"
+}
+# The profile block out of one file. The begin line is the marker alone (trimmed); the end line starts with the end marker (trimmed). A file whose
+# block never ends is left untouched (M1). Symlinks are followed and kept (L1); the new text goes in a temp file next to the target and replaces it only when it differs.
+stp_unblock() {
+  [ -f "$1" ] && grep -qF -- "$PATH_BEGIN" "$1" 2>/dev/null || return 0
+  _ut=$(resolve "$1"); _un="$_ut.mind-unblock.$$"
+  cp -p "$_ut" "$_un" 2>/dev/null || return 0
+  if awk -v b="$PATH_BEGIN" -v e="$PATH_END" 'function t(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+      !skip && t($0) == b { skip = 1; next } skip { if (index(t($0), e) == 1) skip = 0; next } { print } END { if (skip) exit 3 }' "$_ut" > "$_un"; then
+    if cmp -s "$_ut" "$_un"; then rm -f "$_un"
+    elif [ -s "$_un" ]; then mv -f "$_un" "$_ut" 2>/dev/null || rm -f "$_un"
+    else rm -f "$_un"; if [ -L "$1" ]; then : > "$_ut" 2>/dev/null || :; else rm -f "$1"; fi; fi
+  else
+    rm -f "$_un"; printf 'mind-checkin: %s has a "%s" line with no matching end line, so it was left alone; remove the block by hand.\n' "$1" "$PATH_BEGIN" >&2
+  fi
+  return 0
+}
+stp_pend() { printf '%s/pending-signin/%s' "$dir" "$(okey "$1")"; }
+stp_get() { sed -n "s/^$1=//p" "$_pf2" | head -n 1; } # a value out of the pending file $_pf2
+stp_relay_in() { [ -s "$(odir "$1")/refresh" ] && { [ "$(stored_scope "$(odir "$1")")" = "$RELAY_SCOPE" ] || [ -f "$(odir "$1")/narrow" ]; }; }
+# Any mind-plugin@ entry in Claude Code's record, at any scope or project (L4).
+plugin_recorded() {
+  for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+    [ -n "$_c" ] && [ -f "$_c/plugins/installed_plugins.json" ] || continue
+    tr -d '\r\n' < "$_c/plugins/installed_plugins.json" | grep -Eq '"mind-plugin@[A-Za-z0-9._-]+" *: *\[ *\{' && return 0
+  done
+  return 1
+}
+stp_lock() { _sl=0; while ! lock_take "$dir/setup.lock"; do _sl=$((_sl + 1)); [ "$_sl" -le 5 ] || return 1; sleep 1; done; return 0; }
+# The next sign-in this run still owes: relay, launcher, or nothing.
+stp_need() {
+  if ! stp_relay_in "$1"; then echo relay
+  elif [ -n "$STP_LAUNCHER" ] && [ -z "$STP_LSKIP" ] && ! launcher_signed_in "$1"; then echo launcher; fi
+}
+# Step 2a for one phase: ask the Mind, print the link and the code. 0 ok, 1 failed (a line is said), 2 the launcher scope is refused.
+stp_begin() {
+  launcher=; [ "$1" != launcher ] || launcher=1
+  url=$2
+  if ! login_begin; then
+    # L6: only the server's invalid_scope (FS12: the launcher scope is off) means this Mind has no launcher.
+    if [ "$1" = launcher ] && [ "$LOGIN_CODE" = 400 ] && [ "$LOGIN_ERR" = invalid_scope ]; then STP_LSKIP=1; return 2; fi
+    _sn="sign-in"; [ "$1" != launcher ] || _sn="launcher sign-in"
+    stp_say '!!' "$_sn" "could not start sign-in with $origin (HTTP $LOGIN_CODE${LOGIN_ERR:+: $LOGIN_ERR})"; stp_next "$(stp_cmd)"; return 1
+  fi
+  login_show
+}
+stp_save() { # PHASE: the pending sign-in for this origin, replacing any older one
+  mkdir -p "$dir/pending-signin" && chmod 700 "$dir/pending-signin" 2>/dev/null || return 1
+  _pf2=$(stp_pend "$origin")
+  stp_lock || return 1
+  printf 'origin=%s\nphase=%s\nlauncher=%s\ndevice_code=%s\nscope=%s\ninterval=%s\ndeadline=%s\n' "$origin" "$1" "${STP_LAUNCHER:+1}" "$dc" "$asked" "$interval" $(( $(now) + 300 )) > "$_pf2.tmp.$$" && chmod 600 "$_pf2.tmp.$$" && mv -f "$_pf2.tmp.$$" "$_pf2"
+  _sr=$?; lock_release; return $_sr
+}
+# Step 2b for the phase begun in this process or loaded from a pending file: wait for the Allow and store the grant. The sub-shell keeps a die from ending setup.
+stp_finish() { # PHASE DEADLINE
+  _nm="sign-in"; [ "$1" != launcher ] || _nm="launcher sign-in"
+  if ( login_poll "$2"; login_store ); then stp_say ok "$_nm" "signed in to $origin"; return 0; fi
+  stp_say '!!' "$_nm" "not signed in (see above)"; stp_next "$(stp_cmd --start)"
+  return 1
+}
+stp_hooks() {
+  if [ -n "$SETUP_PLUGIN" ]; then stp_say skipped hooks "the plugin holds them; ~/.claude/settings.json is not touched"; return 0; fi
+  if grep -q "$MARKER" "$(settings_path)" 2>/dev/null; then stp_say ok hooks "already in $(settings_path)"; return 0; fi
+  if ( edit_settings install ) >/dev/null 2>&1; then stp_say ok hooks "added to $(settings_path)"; else stp_say '!!' hooks "could not edit $(settings_path); run in a terminal: $dir/bin/mind-checkin install"; stp_next "$dir/bin/mind-checkin install"; fi
+}
+# Steps 3-5: the launchd agent, this checkout's repo, the launcher test.
+stp_launcher() {
+  _o=$1
+  if [ -f "$(plist_dir)/$LABEL.plist" ] && [ -s "$dir/launcher-claude" ]; then stp_say ok "launcher agent" "already installed: $(plist_dir)/$LABEL.plist"
+  elif ( launcher_prep && launcher_agent "$_o" "" ); then rm -f "$dir/launcher-tested"; stp_say ok "launcher agent" "installed: $(plist_dir)/$LABEL.plist"
+  else stp_say '!!' "launcher agent" "not installed (see above; a sandboxed session cannot write ~/Library/LaunchAgents or run launchctl)"; stp_next "$(stp_cmd)"; return 0; fi
+  # 4: the main worktree of this checkout, only when the Mind lists its origin and no line for that repo exists (MO8).
+  _gc=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _gc=
+  if [ -z "$_gc" ] || [ "$(basename "$_gc")" != .git ]; then stp_say skipped "launcher repo" "this is not inside a git checkout; add one with: $dir/bin/mind-checkin launcher add owner/name /path"
+  else
+    _main=$(dirname "$_gc")
+    _r=$(repo_of_url "$(git -C "$_main" remote get-url origin 2>/dev/null)")
+    if [ -z "$_r" ]; then stp_say skipped "launcher repo" "the origin of $_main is not a GitHub repo"
+    elif ! grep -qixF -- "$_r" "$(odir "$_o")/repos" 2>/dev/null; then stp_say skipped "launcher repo" "$_r is not one of this Mind's repos"
+    elif [ -s "$(repos_file)" ] && awk -F"$TAB" -v r="$_r" 'tolower($1) == tolower(r) { f = 1 } END { exit !f }' "$(repos_file)"; then stp_say ok "launcher repo" "$_r is already listed"
+    elif ( launcher_add "$_r" "$_main" ) >/dev/null 2>&1; then stp_say ok "launcher repo" "added $_r -> $_main"
+    else stp_say '!!' "launcher repo" "could not add $_r"; stp_next "$dir/bin/mind-checkin launcher add $_r $_main"; fi
+  fi
+  # 5: a session started the way launchd starts one. Once it has passed, a re-run does not start another.
+  if [ -f "$dir/launcher-tested" ]; then stp_say ok "launcher test" "passed before"
+  else
+    _lt=$( ( launcher_test ) 2>&1 ); _ltrc=$?
+    if [ "$_ltrc" = 0 ] && ! printf '%s\n' "$_lt" | grep -q '^!!'; then wr "$dir/launcher-tested" "$(now)"; stp_say ok "launcher test" "a session started from a bare environment"
+    else printf '%s\n' "$_lt" | grep -v '^ok '; stp_say '!!' "launcher test" "failed (see above)"; stp_next "$dir/bin/mind-checkin launcher test"; fi
+  fi
+  launcher_trust_line
+}
+# Step 6.
+stp_doctor() {
+  _dr=$(cmd_doctor --brief 2>&1)
+  if [ -z "$_dr" ]; then stp_say ok doctor "all checks pass"
+  else printf '%s\n' "$_dr"; stp_say '!!' doctor "something needs a fix (listed above)"; stp_next "$dir/bin/mind-checkin doctor"; fi
+}
+cmd_setup() {
+  url=; server=; checkin_only=; launcher=; _want_l=; _mode=all
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
+      --launcher) _want_l=1; shift ;;
+      --no-launcher) _want_l=; shift ;;
+      --start) [ "$_mode" = all ] || die "give --start or --wait, not both"; _mode=start; shift ;;
+      --wait) [ "$_mode" = all ] || die "give --start or --wait, not both"; _mode=wait; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  _o=$(origin_of "${url:-${MIND_URL:-}}")
+  if [ "$_mode" = wait ] && [ -z "$_o" ]; then
+    # one pending sign-in is unambiguous
+    set -- "$dir"/pending-signin/*
+    if [ $# = 1 ] && [ -f "$1" ]; then _pf2=$1; _o=$(stp_get origin); fi
+  fi
+  [ -z "$url" ] || origin_ok "$_o" || die "say which Mind, with https: $dir/bin/mind-checkin setup --url https://your-mind.example"
+  STP_FLAGS=; [ -z "$_o" ] || STP_FLAGS=" --url $_o"; [ -z "$_want_l" ] || STP_FLAGS="$STP_FLAGS --launcher"
+  command -v curl >/dev/null 2>&1 || die "curl is needed and was not found"
+  init_tmp; : > "$TMP/stp"
+  SETUP=1; SOFT=1
+  LOGIN_AGAIN="Run $dir/bin/mind-checkin setup --start again."
+  # L3: nothing is written (bin, link, profile, settings) until the Mind is named.
+  if ! origin_ok "$_o"; then
+    stp_say '!!' "sign-in" "say which Mind"
+    if [ "$_mode" = wait ]; then STP_NEXT="$dir/bin/mind-checkin setup --start --url https://your-mind.example"; else STP_NEXT="$dir/bin/mind-checkin setup --url https://your-mind.example${_want_l:+ --launcher}"; fi
+    stp_end
+  fi
+  [ -x "$dir/bin/mind-checkin" ] || install_files
+  [ -f "$dir/bin/.plugin-gen" ] || wr "$dir/bin/.plugin-gen" connect-line
+  _gen=; read -r _gen _ < "$dir/bin/.plugin-gen" 2>/dev/null || :
+  if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] || { [ -n "$_gen" ] && [ "$_gen" != connect-line ]; } || plugin_installed || plugin_recorded; then SETUP_PLUGIN=1; fi
+  if [ -n "$_want_l" ]; then
+    if [ -z "${MIND_LAUNCHER_NO_LAUNCHCTL:-}" ] && [ "$(uname -s 2>/dev/null)" != Darwin ]; then stp_say skipped launcher "the launcher runs on a Mac (it uses launchd)"
+    else STP_LAUNCHER=1; fi
+  fi
+  _tried=
+  if [ "$_mode" != wait ]; then
+    stp_path
+    stp_hooks
+    # M2: --start only starts the sign-in: a PATH or hooks step that failed (a sandbox) shows as !! with its terminal command but must not make the exit 1 or the Next line.
+    if [ "$_mode" = start ]; then STP_FAIL=; STP_NEXT=; fi
+    while _ph=$(stp_need "$_o"); [ -n "$_ph" ]; do
+      case " $_tried " in *" $_ph "*) break ;; esac
+      _tried="$_tried $_ph"
+      stp_begin "$_ph" "$_o"; _rc=$?
+      if [ "$_rc" = 2 ]; then
+        stp_say skipped "launcher sign-in" "skipped: this Mind has no launcher"
+        if [ "$_mode" = start ]; then stp_save launcher-skipped; stp_say ok "sign-in" "nothing to wait for; run: $dir/bin/mind-checkin setup --wait --url $_o"; stp_end; fi
+        break
+      fi
+      [ "$_rc" = 0 ] || stp_end
+      if [ "$_mode" = start ]; then
+        stp_save "$_ph" || { stp_say '!!' "sign-in" "could not save the pending sign-in in $dir/pending-signin"; stp_end; }
+        stp_say ok "sign-in" "started; press Allow, then run: $dir/bin/mind-checkin setup --wait --url $_o"
+        STP_NEXT="$dir/bin/mind-checkin setup --wait --url $_o"
+        stp_end
+      fi
+      stp_finish "$_ph" $(( $(now) + 300 )) || stp_end
+    done
+    [ "$_mode" != start ] || { stp_say ok "sign-in" "nothing to start; run: $dir/bin/mind-checkin setup --wait --url $_o"; stp_end; }
+    [ -n "$_tried" ] || stp_say ok "sign-in" "already signed in to $_o"
+  else
+    _pf2=$(stp_pend "$_o")
+    # L2: move the pending file away in one step (rename is atomic), so only one --wait ever holds a given code; every ending removes it.
+    _tk="$_pf2.taken.$$"
+    if [ -f "$_pf2" ] && mv "$_pf2" "$_tk" 2>/dev/null; then
+      _pf2=$_tk
+      _ph=$(stp_get phase); _dl=$(stp_get deadline); dc=$(stp_get device_code); asked=$(stp_get scope); interval=$(stp_get interval)
+      [ "$(stp_get launcher)" != 1 ] || STP_LAUNCHER=1
+      rm -f "$_tk"
+      origin=$_o; url=$_o
+      case $_ph in
+        launcher-skipped) STP_LSKIP=1; stp_say skipped "launcher sign-in" "skipped: this Mind has no launcher" ;;
+        relay|launcher)
+          _okp=
+          if tokok "$dc"; then
+            case $_ph:$asked in relay:"$RELAY_SCOPE"|launcher:"$LAUNCHER_SCOPE") _okp=1 ;; esac
+          fi
+          case $interval in ''|*[!0-9]*) _okp= ;; esac
+          case $_dl in ''|*[!0-9]*) _dl=0 ;; esac
+          if [ -z "$_okp" ]; then stp_say '!!' "sign-in" "the pending sign-in is damaged; run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end; fi
+          if [ "$_dl" -le "$(now)" ]; then stp_say '!!' "sign-in" "the code expired; run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end; fi
+          [ "$interval" -ge 1 ] && [ "$interval" -le 30 ] || interval=5
+          launcher=; [ "$_ph" != launcher ] || launcher=1
+          stp_finish "$_ph" "$_dl" || stp_end ;;
+        *) stp_say '!!' "sign-in" "the pending sign-in is damaged; run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end ;;
+      esac
+    else
+      _ph=$(stp_need "$_o")
+      if [ -n "$_ph" ]; then stp_say '!!' "sign-in" "no sign-in is waiting for $_o (it may have expired); run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end; fi
+      stp_say ok "sign-in" "already signed in to $_o"
+    fi
+    # The launcher needs its own Allow after the relay's: tell the caller to run a second pair, so the person sees that code too.
+    if [ -n "$STP_LAUNCHER" ] && [ -z "$STP_LSKIP" ] && ! launcher_signed_in "$_o"; then
+      stp_print
+      printf 'second sign-in needed: the launcher asks for its own Allow. Run: %s/bin/mind-checkin setup --start --launcher --url %s, then %s/bin/mind-checkin setup --wait --launcher --url %s\n' "$dir" "$_o" "$dir" "$_o"
+      exit 4
+    fi
+  fi
+  if [ -n "$STP_LAUNCHER" ]; then
+    if [ -n "$STP_LSKIP" ]; then stp_say skipped "launcher agent" "skipped: this Mind has no launcher"; else stp_launcher "$_o"; fi
+  fi
+  stp_doctor
+  stp_end
 }
 
 # ---------------------------------------------------------------- watches (BT27-BT37)
@@ -2453,11 +2771,12 @@ case $cmd in
   doctor) cmd_doctor "$@" ;;
   stop-old-relays) cmd_stop_old_relays ;;
   install) cmd_install "$@" ;;
+  setup) cmd_setup "$@" ;;
   launcher) cmd_launcher "$@" ;;
   uninstall) cmd_uninstall ;;
   watch) cmd_watch "$@" ;;
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin install [--launcher [--no-auto-update]] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID | watches | wait ID\n' >&2; exit 2 ;;
 esac
