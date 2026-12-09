@@ -8,7 +8,7 @@
 # and Git Bash.
 #
 #   mind-checkin setup [--url U] [--launcher|--no-launcher] [--start|--wait]   MO4: one command for a new computer: PATH, sign-in, (Mac, --launcher) the launcher, doctor; safe to re-run;
-#                                              --start does the first half (prints the link and code), --wait the rest (second sign-in needed: exit 4)
+#                                              --start does the first half (prints the link and code), --wait the rest (exit 4, second sign-in needed, only on an older Mind that refuses the combined consent, MO5)
 #   mind-checkin install | uninstall         edit ~/.claude/settings.json (only when YOU run this)
 #   mind-checkin login  [--url ORIGIN] [--server NAME] [--checkin-only]
 #   mind-checkin logout [--url ORIGIN] [--server NAME]
@@ -860,7 +860,7 @@ print("error" if r == "busy" else r)
 # link and the user code), poll (wait for the Allow), store (check the reply and write the files). They share globals: url, server,
 # checkin_only, launcher in; origin, asked, dc, uc, link, interval, access, refresh, expires, got between. SOFT=1 (setup) makes begin
 # return 1 with LOGIN_CODE set when the Mind refuses to start, instead of dying. LOGIN_AGAIN is what the person is told to run after a dead code.
-SOFT=; LOGIN_CODE=; LOGIN_ERR=; SETUP=; SETUP_PLUGIN=
+SOFT=; LOGIN_CODE=; LOGIN_ERR=; SETUP=; SETUP_PLUGIN=; both=
 LOGIN_AGAIN='Run the connect line again.'
 login_begin() {
   origin=$(origin_of "${url:-${MIND_URL:-}}")
@@ -871,7 +871,9 @@ login_begin() {
   [ -z "$checkin_only" ] || asked=$SCOPE
   cname=Mind+check-in+hook
   if [ -n "$launcher" ]; then asked=$LAUNCHER_SCOPE; cname=Mind+launcher; fi
-  req "$origin/auth/oauth/device" "client_name=$cname&scope=$(printf '%s' "$asked" | sed 's/:/%3A/')"
+  # MO5: one consent for both powers; the server makes two grants from the one Allow.
+  if [ -n "$both" ]; then asked="$RELAY_SCOPE $LAUNCHER_SCOPE"; cname=Mind+check-in+and+launcher; fi
+  req "$origin/auth/oauth/device" "client_name=$cname&scope=$(printf '%s' "$asked" | sed 's/:/%3A/g; s/ /%20/g')"
   if [ "$CODE" != 200 ]; then
     LOGIN_CODE=$CODE; LOGIN_ERR=$(jstr error | tr -cd 'A-Za-z0-9_.-' | cut -c1-40)
     [ -z "$SOFT" ] || return 1
@@ -910,7 +912,31 @@ login_poll() {
   done
   [ "$CODE" = 200 ] || die "timed out after 5 minutes without an answer. $LOGIN_AGAIN"
 }
+# MO5: a combined reply carries the launcher grant as a separate "launcher" object. Moves it out of $TMP/body (the relay pair stays there) into $TMP/lbody.
+split_launcher() {
+  tr -d '\r\n' < "$TMP/body" > "$TMP/b1"
+  sed -n 's/.*"launcher" *: *{\([^}]*\)}.*/{\1}/p' "$TMP/b1" > "$TMP/lbody"
+  sed 's/,\{0,1\} *"launcher" *: *{[^}]*}//' "$TMP/b1" > "$TMP/body"
+}
+# The launcher grant goes in its own folder, so a relay or check-in sign-in is never touched and the launcher token is never a relay token.
+store_launcher() { # ORIGIN-FOLDER ACCESS REFRESH EXPIRES SCOPE
+  ld="$1/launcher"
+  mkdir -p "$ld" || die "cannot write to $ld"
+  wr "$ld/scope" "$5"
+  wr "$ld/refresh" "$3"; wr "$ld/access" "$2"; wr "$ld/access_exp" $(( $(now) + $4 )); wr "$ld/backoff_until" 0
+  printf 'Signed in to %s for the launcher: this Mac may start Claude Code sessions when you press Fix in a new session in Mind.\n' "$origin"
+}
 login_store() {
+  lacc=; lref=; lexp=; lgot=
+  if [ -n "$both" ]; then
+    split_launcher
+    mv "$TMP/body" "$TMP/rbody"; cp "$TMP/lbody" "$TMP/body"
+    lacc=$(jstr access_token); lref=$(jstr refresh_token); lexp=$(num "$(jnum expires_in)"); lgot=$(jstr scope)
+    mv "$TMP/rbody" "$TMP/body"
+    # Both grants or nothing: a relay token alone, or a launcher object that is not exactly the launcher scope, stores nothing.
+    [ "$lgot" = "$LAUNCHER_SCOPE" ] && tokok "$lacc" && tokok "$lref" && [ "$(jstr scope)" = "$RELAY_SCOPE" ] || die "the server did not return both a relay and a launcher token. Nothing was stored."
+    asked=$RELAY_SCOPE # the relay half is then checked below exactly as a relay-only sign-in
+  fi
   access=$(jstr access_token); refresh=$(jstr refresh_token); expires=$(num "$(jnum expires_in)")
   # What came back must be exactly what was asked for, or the narrower check-in token (an older Mind ignores the scope). Never anything else.
   got=$(jstr scope)
@@ -924,14 +950,10 @@ login_store() {
   wr "$d/origin" "$origin"
   save_gen "$d"
   if [ -n "$launcher" ]; then
-    # Its own folder, so a relay or check-in sign-in is never touched and the launcher token is never a relay token.
-    ld="$d/launcher"
-    mkdir -p "$ld" || die "cannot write to $ld"
-    wr "$ld/scope" "$got"
-    wr "$ld/refresh" "$refresh"; wr "$ld/access" "$access"; wr "$ld/access_exp" $(( $(now) + expires )); wr "$ld/backoff_until" 0
-    printf 'Signed in to %s for the launcher: this Mac may start Claude Code sessions when you press Fix in a new session in Mind.\n' "$origin"
+    store_launcher "$d" "$access" "$refresh" "$expires" "$got"
     return 0
   fi
+  [ -z "$both" ] || store_launcher "$d" "$lacc" "$lref" "$lexp" "$lgot"
   wr "$d/scope" "$got"
   # M3: a Mind that answers a relay request with the narrower check-in token is as signed in as it will get; setup must not ask again.
   if [ "$got" != "$asked" ]; then wr "$d/narrow" "$asked"; else rm -f "$d/narrow"; fi
@@ -961,7 +983,7 @@ login_store() {
 }
 
 cmd_login() {
-  url=; server=; checkin_only=; launcher=
+  url=; server=; checkin_only=; launcher=; both=
   while [ $# -gt 0 ]; do
     case $1 in
       --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
@@ -2166,14 +2188,18 @@ plugin_recorded() {
 stp_lock() { _sl=0; while ! lock_take "$dir/setup.lock"; do _sl=$((_sl + 1)); [ "$_sl" -le 5 ] || return 1; sleep 1; done; return 0; }
 # The next sign-in this run still owes: relay, launcher, or nothing.
 stp_need() {
-  if ! stp_relay_in "$1"; then echo relay
+  if ! stp_relay_in "$1"; then
+    # MO5: both powers in one Allow, unless this Mind refused that (an older Mind) or has no launcher.
+    if [ -n "$STP_LAUNCHER" ] && [ -z "$STP_LSKIP" ] && [ -z "$STP_NOBOTH" ] && ! launcher_signed_in "$1"; then echo both; else echo relay; fi
   elif [ -n "$STP_LAUNCHER" ] && [ -z "$STP_LSKIP" ] && ! launcher_signed_in "$1"; then echo launcher; fi
 }
-# Step 2a for one phase: ask the Mind, print the link and the code. 0 ok, 1 failed (a line is said), 2 the launcher scope is refused.
+# Step 2a for one phase: ask the Mind, print the link and the code. 0 ok, 1 failed (a line is said), 2 the launcher scope is refused, 3 the combined scope is refused (an older Mind: the caller asks again for the relay alone).
 stp_begin() {
   launcher=; [ "$1" != launcher ] || launcher=1
+  both=; [ "$1" != both ] || both=1
   url=$2
   if ! login_begin; then
+    if [ "$1" = both ] && [ "$LOGIN_CODE" = 400 ] && [ "$LOGIN_ERR" = invalid_scope ]; then STP_NOBOTH=1; return 3; fi
     # L6: only the server's invalid_scope (FS12: the launcher scope is off) means this Mind has no launcher.
     if [ "$1" = launcher ] && [ "$LOGIN_CODE" = 400 ] && [ "$LOGIN_ERR" = invalid_scope ]; then STP_LSKIP=1; return 2; fi
     _sn="sign-in"; [ "$1" != launcher ] || _sn="launcher sign-in"
@@ -2256,7 +2282,7 @@ stp_doctor() {
   else printf '%s\n' "$_dr"; stp_say '!!' doctor "something needs a fix (listed above)"; stp_next "$dir/bin/mind-checkin doctor"; fi
 }
 cmd_setup() {
-  url=; server=; checkin_only=; launcher=; _want_l=; _mode=all
+  url=; server=; checkin_only=; launcher=; both=; _want_l=; _mode=all; STP_NOBOTH=
   while [ $# -gt 0 ]; do
     case $1 in
       --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
@@ -2303,6 +2329,7 @@ cmd_setup() {
       case " $_tried " in *" $_ph "*) break ;; esac
       _tried="$_tried $_ph"
       stp_begin "$_ph" "$_o"; _rc=$?
+      [ "$_rc" != 3 ] || continue
       if [ "$_rc" = 2 ]; then
         stp_say skipped "launcher sign-in" "skipped: this Mind has no launcher"
         if [ "$_mode" = start ]; then stp_save launcher-skipped; stp_say ok "sign-in" "nothing to wait for; run: $dir/bin/mind-checkin setup --wait --url $_o"; stp_end; fi
@@ -2331,10 +2358,10 @@ cmd_setup() {
       origin=$_o; url=$_o
       case $_ph in
         launcher-skipped) STP_LSKIP=1; stp_say skipped "launcher sign-in" "skipped: this Mind has no launcher" ;;
-        relay|launcher)
+        relay|launcher|both)
           _okp=
           if tokok "$dc"; then
-            case $_ph:$asked in relay:"$RELAY_SCOPE"|launcher:"$LAUNCHER_SCOPE") _okp=1 ;; esac
+            case $_ph:$asked in relay:"$RELAY_SCOPE"|launcher:"$LAUNCHER_SCOPE"|both:"$RELAY_SCOPE $LAUNCHER_SCOPE") _okp=1 ;; esac
           fi
           case $interval in ''|*[!0-9]*) _okp= ;; esac
           case $_dl in ''|*[!0-9]*) _dl=0 ;; esac
@@ -2342,6 +2369,7 @@ cmd_setup() {
           if [ "$_dl" -le "$(now)" ]; then stp_say '!!' "sign-in" "the code expired; run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end; fi
           [ "$interval" -ge 1 ] && [ "$interval" -le 30 ] || interval=5
           launcher=; [ "$_ph" != launcher ] || launcher=1
+          both=; [ "$_ph" != both ] || both=1
           stp_finish "$_ph" "$_dl" || stp_end ;;
         *) stp_say '!!' "sign-in" "the pending sign-in is damaged; run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end ;;
       esac
@@ -2350,7 +2378,7 @@ cmd_setup() {
       if [ -n "$_ph" ]; then stp_say '!!' "sign-in" "no sign-in is waiting for $_o (it may have expired); run setup --start again"; stp_next "$(stp_cmd --start)"; stp_end; fi
       stp_say ok "sign-in" "already signed in to $_o"
     fi
-    # The launcher needs its own Allow after the relay's: tell the caller to run a second pair, so the person sees that code too.
+    # Only when the combined ask was refused (an older Mind): the launcher needs its own Allow after the relay's: tell the caller to run a second pair, so the person sees that code too.
     if [ -n "$STP_LAUNCHER" ] && [ -z "$STP_LSKIP" ] && ! launcher_signed_in "$_o"; then
       stp_print
       printf 'second sign-in needed: the launcher asks for its own Allow. Run: %s/bin/mind-checkin setup --start --launcher --url %s, then %s/bin/mind-checkin setup --wait --launcher --url %s\n' "$dir" "$_o" "$dir" "$_o"
