@@ -1340,7 +1340,7 @@ machine_check_mind_url() {
     if [ -n "$_slug" ] && grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 11 '!!' mind-url "MIND_URL is not set, so the plugin's MCP server cannot start in this repo" "$_fix11"
     else chk 11 -- mind-url "MIND_URL is not set, and this repository is not one of the Mind's"; fi
   elif [ "$(origin_of "$MIND_URL")" = "$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')" ] && origin_ok "$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')"; then chk 11 ok mind-url "this repo names its Mind: $MIND_URL"
-  else chk 11 '!!' mind-url "MIND_URL ($MIND_URL) is not a plain origin (no path, no trailing slash, https:// unless local)" "$_fix11"; fi
+  else chk 11 '!!' mind-url "MIND_URL is not a plain origin (no path, no trailing slash, https:// unless local)" "$_fix11"; fi # MO3: the value is never echoed (a repo chooses it, and this line reaches the model)
 }
 machine_check_path() {
   # 10: the mind-checkin first on PATH is the installed one (a repo checkout's would be an older or newer script than the hooks run).
@@ -1759,8 +1759,7 @@ cmd_install() {
   # A re-run forgives a version the relay paused for not answering two wakes.
   rm -f "$dir"/relays/*.misses 2>/dev/null
   printf 'Installed to %s and added the PostToolUse and Stop hooks to %s.\n' "$dir/bin" "$sp"
-  # The connect script signs in right after this, so it has no next step to name.
-  [ -n "${MIND_CHECKIN_CONNECTING:-}" ] || printf 'Next: %s/bin/mind-checkin login --url https://your-mind.example\n' "$dir"
+  printf 'Next: %s/bin/mind-checkin login --url https://your-mind.example\n' "$dir"
 }
 
 cmd_uninstall() {

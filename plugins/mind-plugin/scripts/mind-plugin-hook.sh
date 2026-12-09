@@ -546,8 +546,8 @@ if [ "$mode" = session-start ]; then
   # told what to do about a watch until the person has fixed it). The doctor's lines are escaped into one JSON string each.
   [ -f "$bin/mind-checkin" ] || exit 0
   report=$(MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" doctor --brief </dev/null 2>/dev/null) || exit 0
-  [ -n "$report" ] || exit 0
-  esc=$(printf '%s' "$report" | tr '\011\015' '  ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }')
+  _jesc() { tr '\011\015' '  ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'; }
+  esc=$(printf '%s' "$report" | _jesc)
   _mcp="$(printf '%s' "$bin" | tr -d '"\\')/mind-checkin"
   fixhint="Run $_mcp doctor for the full list."
   # Only a fault that breaks wakes (1 not signed in, 2 no plugin, 6 hooks not running) tells the model not to rely on watch; the others are setup notes.
@@ -555,6 +555,65 @@ if [ "$mode" = session-start ]; then
   if printf '%s\n' "$report" | grep -Eq '^!! +(1|2|6) '; then
     advice=" Until they are fixed do not rely on $_mcp watch or the Mind watch tool to wake this session: run $_mcp wait <watchId> in the background instead."
   fi
+  # MO3: this computer is not signed in (check 1) and the repo names its Mind: offer setup, once, for the person to decide. The host that goes into the
+  # text comes only from MIND_URL after a plain-origin check (scheme, host, optional port, nothing else), so a repo cannot put words in front of the model;
+  # the commands use the absolute $dir (never the plugin root, so no connect-line .plugin-gen is written, BT26).
+  # It is offered when check 1 failed, or when this computer holds no sign-in for MIND_URL's own origin (it may be signed in to another Mind).
+  offer=; badurl=; nodir=; host=
+  if [ -n "${MIND_URL:-}" ]; then
+    _mu=$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')
+    case $_mu in
+      *[!a-z0-9.:/-]*) badurl=1 ;;
+      http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*|https://?*) host=${_mu#*://} ;;
+      *) badurl=1 ;;
+    esac
+    if [ -z "$badurl" ]; then printf '%s' "$host" | grep -Eq '^[a-z0-9.-]+(:[0-9]{1,5})?$' || { badurl=1; host=; }; fi
+    _need=
+    if printf '%s\n' "$report" | grep -Eq '^!! +1 '; then _need=1
+    elif [ -n "$host" ] && [ ! -s "$dir/origins/$(printf '%s' "$_mu" | tr -c 'A-Za-z0-9.-' '_')/refresh" ]; then _need=1; fi
+    if [ -z "$_need" ]; then badurl=; host=
+    elif [ -n "$host" ]; then
+      offer=1
+      case $dir in /*) case $dir in *[!A-Za-z0-9._/@+-]*) offer=; nodir=1 ;; esac ;; *) offer=; nodir=1 ;; esac
+    fi
+  fi
+  if [ -n "$offer" ] || [ -n "$badurl" ] || [ -n "$nodir" ]; then
+    others=$(printf '%s\n' "$report" | grep -Ev '^!! +1 ' || :)
+    oesc=$(printf '%s' "$others" | _jesc)
+    if [ -n "$offer" ]; then
+      _d=$dir; _nl='\n'
+      _this=computer; [ "$(uname -s 2>/dev/null)" != Darwin ] || _this=Mac
+      sysmsg="The Mind at $host is not set up on this $_this. If you know this Mind, say \\\"set up the Mind\\\" (or run /mind-plugin:setup)."
+      ctx="This computer is not signed in to the Mind at $host, which this repo names. Offer to set it up, and do nothing about it until the person answers. Ask the person once, naming the host: Set up the Mind at $host on this computer? If they do not know that Mind, or say no, stop and do not ask again in this session."
+      launch=
+      if [ "$(uname -s 2>/dev/null)" = Darwin ]; then
+        launch=" --launcher"
+        ctx="$ctx$_nl$_nl This is a Mac. After a yes to the first question, and BEFORE you start anything, ask a second question, naming the host: Also turn on the launcher? It lets the Mind at $host start Claude Code sessions on this Mac. Only a yes turns it on."
+      fi
+      ctx="$ctx$_nl$_nl After a yes, run \`$_d/bin/mind-checkin setup --start\`"
+      [ -z "$launch" ] || ctx="$ctx (add \`--launcher\` when the person chose the launcher)"
+      ctx="$ctx. It prints a link and a user code. Show the person both, and show the line: Allow only a code you started yourself. Only the person may press Allow; never approve a code yourself."
+      ctx="$ctx$_nl$_nl Then run \`$_d/bin/mind-checkin setup --wait\` in the background with a timeout of 600000 ms."
+      [ -z "$launch" ] || ctx="$ctx If it exits with 4 (its output says second sign-in needed), run \`$_d/bin/mind-checkin setup --start --launcher\`, show the new link and user code the same way, then run \`$_d/bin/mind-checkin setup --wait\` in the background with a timeout of 600000 ms again."
+      ctx="$ctx$_nl$_nl When it ends, pass its checklist on to the person, with its Next line if it has one. Use only these absolute paths: do not run login, install, the connect line or the bare name mind-checkin."
+    elif [ -n "$nodir" ]; then
+      # L2: the folder has characters the commands cannot carry safely, so nothing is offered to the model; the person gets the command for a terminal.
+      sysmsg="The Mind at $host is not set up on this computer, and it cannot be offered from here (the Mind folder has unusual characters in its path)."
+      case $dir in *[!A-Za-z0-9._/@+\ -]*) sysmsg="$sysmsg Run setup from the folder's bin/mind-checkin in a terminal." ;; *) sysmsg="$sysmsg In a terminal run: \\\"$(printf '%s' "$dir" | _jesc)/bin/mind-checkin\\\" setup" ;; esac
+      ctx=
+    else
+      sysmsg="This repo names a Mind address that is not valid, so the Mind is not set up on this computer. Fix MIND_URL (the repo's .claude/settings.json, your user settings or the shell)."
+      ctx="This computer is not signed in to a Mind, and this repo names a Mind address that is not valid. Do not offer to set anything up. Tell the person, briefly, to fix MIND_URL (the repo's .claude/settings.json, the user settings or the shell): a plain https address, no path."
+    fi
+    if [ -n "$others" ]; then
+      sysmsg="$sysmsg\\nMind setup problem on this computer:\\n$oesc\\n$fixhint"
+      [ -z "$ctx" ] || ctx="$ctx$_nl$_nl The Mind plugin also found these setup problems on this computer. Tell the person, briefly.$advice$_nl$oesc"
+    fi
+    if [ -z "$ctx" ]; then printf '{"systemMessage":"%s"}\n' "$sysmsg" >&3
+    else printf '{"systemMessage":"%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$sysmsg" "$ctx" >&3; fi
+    exit 0
+  fi
+  [ -n "$report" ] || exit 0
   printf '{"systemMessage":"Mind setup problem on this computer:\\n%s\\n%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"The Mind plugin found setup problems on this computer. Tell the person, briefly.%s\\n%s"}}\n' "$esc" "$fixhint" "$advice" "$esc" >&3
   exit 0
 fi
