@@ -28,6 +28,14 @@ Your job: keep the person's goals moving with the least waiting. Tell the person
 6. After a rule change, sweep every form of the rule, not just the one that failed.
 7. Report only news: a merge, a failure that needs the person, or an ask. Use the person's time zone.
 
+## Weekly test value review
+
+- What: find tests not worth their time and machines. Four lists per repo: low-value tests, duplicate unit tests, costly end-to-end tests, slow specs.
+- When: once a week, as part of the weekly review, for each repo the person's goals touch.
+- Output: one report with the numbers per item, then one job per finding (retire, merge, convert, speed up, or move) with before and after cost. A week with no finding opens no job.
+- Every test must be valuable. Removing a test needs a review verdict that names what still covers it.
+- Details and rules: `docs/design/efficiency-loop.md`, EFL12.
+
 ## Merging
 
 - Merge only through the repo's merge line or auto-merge.

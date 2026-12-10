@@ -400,7 +400,7 @@ fi
 if [ "$mode" = mind-tool ]; then
   # The tools whose input schema has `session: SESSION_ARG`. mcp/src/test/sessionHookDrift.test.ts fails when this list or the matcher in
   # hooks.json differs from the MCP registrations.
-  MIND_SESSION_TOOLS="add_criterion add_mockup attach_decision_writeup comment_on_criterion complete_todo edit_criterion mark_urgent propose_criterion_change propose_system_change propose_tree_change raise_decision remove_criterion report report_criterion_progress reveal_decision session_eta set_criterion_position set_required_roles submit_spec wait_for_decisions withdraw_decision withdraw_proposal"
+  MIND_SESSION_TOOLS="add_criterion add_mockup attach_decision_writeup close_item comment_on_criterion complete_todo decide_item edit_criterion edit_item mark_urgent propose_criterion_change propose_system_change propose_tree_change raise_decision remove_criterion report report_criterion_progress reveal_decision session_eta set_criterion_position set_required_roles submit_spec wait_for_decisions withdraw_decision withdraw_proposal"
   input=$(head -c 262145) || exit 0
   [ "$(printf '%s' "$input" | wc -c)" -le 262144 ] || exit 0 # over 256 KB
   # Stage A: the hook input's top-level session_id (a UUID), transcript_path and cwd, one per line; nothing for another tool.

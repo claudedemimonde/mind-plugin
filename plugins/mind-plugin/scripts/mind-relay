@@ -39,6 +39,8 @@
 #    Past it, held results go out as ONE bundled turn at most every 15 minutes (hourly after 3 hours with no person's turn): the newest 30 in full,
 #    older ones as ids ("list_jobs has them"); a done-with-PR result keeps its R record. A line older than 7 days is retired with one turn. Every text
 #    field comes quoted from the server, as for a message.
+#    Coalescing: done/PASS results of a session wait and go out as ONE turn (a line each) at most every 10 minutes (MIND_RELAY_JOB_COALESCE minutes or
+#    job-coalesce-min, 0 = off); FAIL, BLOCKED, ROUND_CAP, held and push-refused results still post at once.
 #  - Watches (BT27-BT37): `mind-checkin watch` writes `W <epoch> <watchId>` lines to relays/KEY.watches (PP20 a), the hook still to sessions/<id>.watches, which the relay keeps reading (migration); the relay appends `D <watchId>`
 #    when an id was posted or the server called it denied. The poll names the open ids (at most 20, never one it holds as fired). A fired answer
 #    (`K id fired "quoted firedText"`) is kept in relays/KEY.wended and posted in ONE turn with whatever else that poll brings: a job turn, a
@@ -91,6 +93,12 @@ NOTICE_TTL=86400
 FOLLOWS_MAX=10
 WPACE=$(num "${MIND_RELAY_WPACE:-}" 120)
 BUNDLE_EVERY=$(num "${MIND_RELAY_BUNDLE:-}" 900)
+# Setting: done/PASS job results of a session are coalesced into ONE turn at most every JOB_COALESCE_MIN minutes (default 10, 0 = off). The value is
+# MIND_RELAY_JOB_COALESCE (minutes) or the first line of $dir/job-coalesce-min; MIND_RELAY_JOB_COALESCE_SEC (seconds) is for the tests.
+_jc=${MIND_RELAY_JOB_COALESCE:-}
+[ -n "$_jc" ] || { [ ! -f "$dir/job-coalesce-min" ] || read -r _jc < "$dir/job-coalesce-min" || :; }
+JOB_COALESCE_MIN=$(num "$_jc" 10)
+JOB_COALESCE=$(num "${MIND_RELAY_JOB_COALESCE_SEC:-}" $((JOB_COALESCE_MIN * 60)))
 BUNDLE_SLOW=$(num "${MIND_RELAY_BUNDLE_SLOW:-}" 3600)
 IDLE_BRAKE=$(num "${MIND_RELAY_IDLE_BRAKE:-}" 10800)
 DLV_RETRY=$(num "${MIND_RELAY_DLV_RETRY:-}" 60)
@@ -166,6 +174,7 @@ wpostedf="$dir/relays/$key.wposted"
 wsettlef="$dir/relays/$key.wsettle"
 wpacef="$dir/relays/$key.wpace"
 jbundlef="$dir/relays/$key.jbundle"
+jcoalf="$dir/relays/$key.jcoal"
 agentsatf="$dir/relays/$key.agents-at"
 agentsnf="$dir/relays/$key.agents-nudged"
 heldf="$dir/relays/$key.held"
@@ -481,6 +490,10 @@ held_note() {
   if [ "$HELDJ" -gt 0 ]; then
     _hj=$(( $(fnum "$jbundlef") + $(bundle_every) ))
     if [ "$NEXT" -eq 0 ] || [ "$_hj" -lt "$NEXT" ]; then NEXT=$_hj; fi
+  fi
+  if [ "$COALHELD" -gt 0 ]; then
+    _hc=$(( $(fnum "$jcoalf") + JOB_COALESCE ))
+    if [ "$NEXT" -eq 0 ] || [ "$_hc" -lt "$NEXT" ]; then NEXT=$_hc; fi
   fi
   wr "$heldf" "$HELD $NEXT"
 }
@@ -1381,7 +1394,7 @@ JOBPOLL=
 JOBPR=
 jobs_flush() {
   JOBPOLL=; JOBPR=; HELDJ=
-  : > "$T/jheld"
+  : > "$T/jheld"; : > "$T/jcoal"; COALHELD=0
   jobs_stream
   jobs_plan > "$T/jplan"
   while read -r _t _s _rest; do
@@ -1391,16 +1404,43 @@ jobs_flush() {
       W) JOBPOLL=${JOBPOLL:+$JOBPOLL,}$_s ;;
       X) JOBPR=${JOBPR:+$JOBPR,}$_s ;;
       Q) jobs_close_ids $_s $_rest ;;
-      P) jobs_turn $_s $_rest || { [ $? -ne 3 ] || printf '%s %s\n' "$_s" "$_rest" >> "$T/jheld"; } ;;
+      P) if jobs_coalescable $_rest; then printf '%s %s\n' "$_s" "$_rest" >> "$T/jcoal"
+         else jobs_turn $_s $_rest || { [ $? -ne 3 ] || printf '%s %s\n' "$_s" "$_rest" >> "$T/jheld"; }; fi ;;
       R) jobs_retire $_s $_rest ;;
     esac
   done < "$T/jplan"
+  jobs_coalesce
   jobs_bundle
-  HELDJ=0
+  HELDJ=$COALHELD
   if [ -s "$T/jheld" ] && [ -z "$BUNDLED" ]; then
     while read -r _hs _hr; do for _hi in $_hr; do HELDJ=$((HELDJ + 1)); done; done < "$T/jheld"
   fi
   return 0
+}
+# Job-result coalescing: a group whose held results are all done/PASS (flag q) waits for the per-session window; anything else (a FAIL, BLOCKED, ROUND_CAP,
+# held, push refused, a cancel) is posted by jobs_turn at once. A job a session waits on by wait_for_jobs is answered by that call, and one it watches
+# (`mind-checkin watch job`) is delivered at once by the watch turn, so neither depends on this window.
+COALHELD=0
+jobs_coalescable() { # ids...
+  [ "$JOB_COALESCE" -gt 0 ] || return 1
+  for _ci in "$@"; do
+    [ "$(awk -F"$TAB" -v id="$_ci" '$1 == id { print $2; exit }' "$jendedf")" = q ] || return 1
+  done
+}
+# The held coalescable groups ($T/jcoal: "sid ids...") go out as ONE turn per session, each job on one line, once the window since the last coalesced
+# turn has passed (the first result after a quiet spell posts at once). A group the hourly cap refuses goes on to the bundle.
+jobs_coalesce() {
+  [ -s "$T/jcoal" ] || return 0
+  _cn=$(date +%s)
+  if [ $((_cn - $(fnum "$jcoalf"))) -lt "$JOB_COALESCE" ]; then
+    COALHELD=$(awk '{ n += NF - 1 } END { print n + 0 }' "$T/jcoal")
+    return 0
+  fi
+  awk '{ s = $1; for (i = 2; i <= NF; i++) a[s] = a[s] " " $i; if (!(s in o)) { o[s] = ++n; k[n] = s } } END { for (i = 1; i <= n; i++) print k[i] a[k[i]] }' "$T/jcoal" > "$T/jcoal.m"
+  while read -r _cs _crest; do
+    # shellcheck disable=SC2086
+    jobs_turn $_cs $_crest && wr "$jcoalf" "$_cn" || { [ $? -ne 3 ] || printf '%s %s\n' "$_cs" "$_crest" >> "$T/jheld"; }
+  done < "$T/jcoal.m"
 }
 # After a poll: what the server said about the jobs. Denied ids are closed; an ended result is held (jended) until its group posts.
 JPROG=
@@ -1428,7 +1468,7 @@ take_jobs() {
   _tn=$(date +%s)
   while IFS=$TAB read -r _i _kind _out _lab _url _rea _spend; do
     awk -F"$TAB" -v id="$_i" '$1 == id { f = 1 } END { exit !f }' "$jendedf" && continue
-    case $_out in FAIL|BLOCKED|failed) _fl=u ;; cancelled) _fl=c ;; *) _fl=p ;; esac
+    case $_out in FAIL|BLOCKED|failed) _fl=u ;; cancelled) _fl=c ;; done|PASS) _fl=q ;; *) _fl=p ;; esac
     if [ "$_kind" = plain ]; then
       _line="job $_i ended: $_out; read it with get_job"
     else
