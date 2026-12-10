@@ -7,7 +7,7 @@
 # (DESIGN.md "Build" BT10-BT17). POSIX sh and curl: no Node, no jq. Works on macOS sh, dash
 # and Git Bash.
 #
-#   mind-checkin setup [--url U] [--launcher|--no-launcher] [--start|--wait]   MO4: one command for a new computer: PATH, sign-in, (Mac, --launcher) the launcher, doctor; safe to re-run;
+#   mind-checkin setup [--url U] [--launcher|--no-launcher] [--start|--wait|--path-only]   MO4: one command for a new computer: PATH, sign-in, (Mac, --launcher) the launcher, doctor; safe to re-run;
 #                                              --start does the first half (prints the link and code), --wait the rest (exit 4, second sign-in needed, only on an older Mind that refuses the combined consent, MO5)
 #   mind-checkin install | uninstall         edit ~/.claude/settings.json (only when YOU run this)
 #   mind-checkin login  [--url ORIGIN] [--server NAME] [--checkin-only]
@@ -2367,7 +2367,7 @@ stp_doctor() {
   else printf '%s\n' "$_dr"; stp_say '!!' doctor "something needs a fix (listed above)"; stp_next "$dir/bin/mind-checkin doctor"; fi
 }
 cmd_setup() {
-  url=; server=; checkin_only=; launcher=; both=; _want_l=; _mode=all; STP_NOBOTH=
+  url=; server=; checkin_only=; launcher=; both=; _want_l=; _mode=all; STP_NOBOTH=; _path_only=
   while [ $# -gt 0 ]; do
     case $1 in
       --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
@@ -2375,6 +2375,7 @@ cmd_setup() {
       --no-launcher) _want_l=; shift ;;
       --start) [ "$_mode" = all ] || die "give --start or --wait, not both"; _mode=start; shift ;;
       --wait) [ "$_mode" = all ] || die "give --start or --wait, not both"; _mode=wait; shift ;;
+      --path-only) _path_only=1; shift ;; # MO16: only step 1 (PATH), no Mind needed; the connect line runs it before git, Claude Code and the plugin
       *) die "unknown option $1" ;;
     esac
   done
@@ -2390,6 +2391,7 @@ cmd_setup() {
   init_tmp; : > "$TMP/stp"
   SETUP=1; SOFT=1
   LOGIN_AGAIN="Run $dir/bin/mind-checkin setup --start again."
+  if [ -n "$_path_only" ]; then [ -x "$dir/bin/mind-checkin" ] || install_files; stp_path; stp_print; exit 0; fi
   # L3: nothing is written (bin, link, profile, settings) until the Mind is named.
   if ! origin_ok "$_o"; then
     stp_say '!!' "sign-in" "say which Mind"

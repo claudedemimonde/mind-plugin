@@ -195,6 +195,12 @@ function unesc(r,  o,p,c){o="";while((p=index(r,"\\"))>0){c=substr(r,p+1,1)
 #     repeating backstop: {"decision":"block"} once, naming the installed mind-checkin, and the
 #     ask is recorded so the same launches are never asked about again. stop_hook_active, a hook_event_name other than Stop (SubagentStop),
 #     or an agent_id: nothing.
+#   - FF5 fill gate (owner 2026-12-09, on by default; DESIGN.md FF5): `wait-post` also records get_build_capacity (type capacity, the sum of
+#     its buildCapacity numbers) and add_backlog (type queued); request_work/request_test_run/request_experiment launches count as queued.
+#     `wait-stop` on a lead (a live repeating watch, and a get_build_capacity read or an add_backlog in the ledger; a request_* launch
+#     alone is not a lead) blocks (once per 25 min) when it has not read
+#     get_build_capacity in 45 min, or the last read showed free slots and nothing was queued since and the last message has no line
+#     starting "FILL: " (a FILL line is recorded as type fill).
 _wlib='
 function ld(s){CUR=s;return load(s)}
 function rv(key,  k){k=find(key);if(k<=0)return "";return substr(CUR,MS[k],ME[k]-MS[k]+1)}
@@ -242,19 +248,39 @@ function agchk(r,  x){sub(/^[ \t\n\r]+/,"",r);if(substr(r,1,1)!="{")return 0;ld(
   return 1}
 function lnum(l,k,  m){if(!match(l,"\"" k "\":[0-9]+"))return 0;m=substr(l,RSTART,RLENGTH);sub(/.*:/,"",m);return m+0}
 function lstr(l,k,  m){if(!match(l,"\"" k "\":\"[^\"]*\""))return "";m=substr(l,RSTART,RLENGTH);sub(/^"[^"]*":"/,"",m);return substr(m,1,length(m)-1)}
-function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc){
+function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat){
   if(ev!=""&&ev!="Stop")exit
   if(rv("stop_hook_active")=="true"||sa!=""||sid=="")exit
   f=ENVIRON["WAITS"] "/" sid ".jsonl";n=0;RS="\n"
   while((getline l < f)>0){at=lnum(l,"at");if(at<NOW-604800)continue;ty=lstr(l,"type");w=lstr(l,"wid")
-    if(ty=="launch"){if(at>NOW-86400){n++;LA[n]=at;LI[n]=lstr(l,"id") " (" lstr(l,"desc") ")"}}
+    if(ty=="capacity"){if(at>=cat){cat=at;cfree=lnum(l,"free")}}
+    else if(ty=="queued"){if(at>qat)qat=at;if(at>bat)bat=at}
+    else if(ty=="fill"){if(at>fat)fat=at}
+    else if(ty=="fillnudged"){if(at>fn)fn=at}
+    else if(ty=="launch"){tl=lstr(l,"tool");if((tl=="request_work"||tl=="request_test_run"||tl=="request_experiment")&&at>qat)qat=at
+      if(at>NOW-86400){n++;LA[n]=at;LI[n]=lstr(l,"id") " (" lstr(l,"desc") ")"}}
     else if(ty=="backstop"){u=lnum(l,"until");if(w=="")w="#" at;if(KU[w]>u)u=KU[w];KU[w]=u;BU[w]=u;BL[w]=(lnum(l,"live")||(w in WS));if(lnum(l,"rep"))KR[w]=1}
     else if(ty=="waiter"){WS[w]=1;if(w in BU)BL[w]=1}
     else if(ty=="unwatch"){if(w in BU)delete BU[w]}
     else if(ty=="clear"){for(w in BU)delete BU[w]}
     else if(ty=="nudged")n=0}
   close(f)
-  for(w in BU)if(BU[w]>NOW&&BL[w]&&KR[w])exit
+  for(w in BU)if(BU[w]>NOW&&BL[w]&&KR[w])lead=1
+  if(lead){
+    # FF5 (NB, owner 2026-12-09): a lead on watch ticks reads get_build_capacity and, with free PCs, queues work or writes a FILL: line.
+    # Only a session that has read get_build_capacity or called add_backlog is a lead; asked at most once per 25 min. A request_work /
+    # request_test_run / request_experiment launch alone does not make a lead: the wait backstop makes every launcher hold a repeating
+    # watch, so counting launches would gate every session that waits on a job. After a capacity read such a launch counts as queued.
+    if(!(cat>0||bat>0)||(fn>0&&NOW-fn<1500))exit
+    lam=jdec(rv("last_assistant_message"));curfill=(lam ~ /(^|\n)[ \t]*FILL: /)
+    if(curfill)printf "L {\"at\":%.0f,\"type\":\"fill\"}\n",NOW
+    why=""
+    if(cat==0||NOW-cat>2700)why="you have not called get_build_capacity in the last 45 minutes (one per watch tick)"
+    else if(cfree>0&&qat<cat&&fat<cat&&!curfill)why="get_build_capacity showed " cfree " free build slot(s) and you queued nothing since"
+    if(why=="")exit
+    printf "L {\"at\":%.0f,\"type\":\"fillnudged\"}\n",NOW
+    print "B FILL GATE: " why ". Owner rule 2026-12-09: on every watch tick call get_build_capacity; with free PCs, queue work now (request_work, or add_backlog items for the pool fill), or write one line starting FILL: <why every free PC is better left idle>. An idle PC with needed work waiting is the failure. Do that before ending the turn."
+    exit}
   cnt=0;names=""
   for(i=1;i<=n;i++){cnt++;if(cnt<=8)names=names (names==""?"":", ") LI[i]}
   if(!cnt)exit
@@ -304,6 +330,13 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     if(w==""||length(w)>64||!rec)exit
     bs(w,wend(grab(tr,BQ "until" BQ " *: *" BQ "[0-9TZtz:.+-]+"),wu,wk,wt),1,wk " " wt,isrep(wk,wt))
     exit}
+  if(t==P "get_build_capacity"){
+    if(err||!rec)exit
+    x=tr;f=0;k=0
+    while(match(x,BQ "buildCapacity" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);x=substr(x,RSTART+RLENGTH);sub(/.*: */,"",m);f+=m;k++}
+    if(k)printf "L {\"at\":%.0f,\"type\":\"capacity\",\"free\":%d}\n",NOW,f
+    exit}
+  if(t==P "add_backlog"){if(!err&&rec)printf "L {\"at\":%.0f,\"type\":\"queued\"}\n",NOW;exit}
   if(t==P "unwatch"){if(rec&&!err&&wwid ~ /^[A-Za-z0-9_-]+$/&&length(wwid)<=64)rec1("unwatch",wwid);exit}
   if(t!="Bash"||!rec||err)exit
   c=cmd;gsub(/["\047\\]/,"",c);gsub(/[\t\n\r]/," ",c)

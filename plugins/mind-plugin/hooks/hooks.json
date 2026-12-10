@@ -55,7 +55,7 @@
         ]
       },
       {
-        "matcher": "^(Agent|Task|Bash|mcp__plugin_mind-plugin_mind__(request_work|request_test_run|request_experiment|watch|unwatch))$",
+        "matcher": "^(Agent|Task|Bash|mcp__plugin_mind-plugin_mind__(request_work|request_test_run|request_experiment|watch|unwatch|get_build_capacity|add_backlog))$",
         "hooks": [
           {
             "type": "command",
