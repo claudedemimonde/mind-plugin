@@ -110,6 +110,8 @@ BACKOFF_MAX=$(num "${MIND_RELAY_BACKOFF_MAX:-}" 300)
 JOB_RETIRE=$(num "${MIND_RELAY_JOB_RETIRE:-}" 604800)
 AGENTS_EVERY=$(num "${MIND_RELAY_AGENTS_EVERY:-}" 600)
 TICK=$(num "${MIND_RELAY_TICK:-}" 5)
+# The nap of an idle cycle (nothing to poll for): 5 s with a held result to retry, else 15 s. MIND_RELAY_NAP (seconds, may be fractional) is for the tests.
+case ${MIND_RELAY_NAP:-} in ''|*[!0-9.]*|*.*.*|.) NAP= ;; *) NAP=$MIND_RELAY_NAP ;; esac
 [ "$TICK" -ge 1 ] || TICK=1
 
 key=${1:-}
@@ -363,6 +365,12 @@ nap() {
     alive || return 1
   done
   return 0
+}
+# The idle-cycle nap: $1 seconds, or MIND_RELAY_NAP when set (a single sleep, then the same liveness check).
+idle_nap() {
+  [ -n "$NAP" ] || { nap "$1"; return; }
+  sleep "$NAP"
+  alive
 }
 # The transport: one JSON text (already escaped) as a user turn, after the auth line. No reply line exists.
 # The post is stamped (and the session's idle state read) BEFORE the send: a session that wakes and runs a hook while nc is still open would
@@ -1807,7 +1815,7 @@ while :; do
     # Nothing to poll for. The loop is healthy, signed in and listening: `mind-checkin status --here` reads this stamp.
     wr "$polledf" "$(date +%s)"
     # A held job result (over the job cap) is tried again soon.
-    if [ -s "$jendedf" ] || [ -s "$wendedf" ] || [ -s "$wpostedf" ] || [ -s "$wsettlef" ] || [ -s "$tendedf" ]; then nap 5 || exit 0; else nap 15 || exit 0; fi
+    if [ -s "$jendedf" ] || [ -s "$wendedf" ] || [ -s "$wpostedf" ] || [ -s "$wsettlef" ] || [ -s "$tendedf" ]; then idle_nap 5 || exit 0; else idle_nap 15 || exit 0; fi
     continue
   fi
   TOKEN=$(sh "$here/mind-checkin" token "$ORIGIN" 2>/dev/null) || TOKEN=
