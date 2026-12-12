@@ -24,7 +24,7 @@
 #   mind-checkin self-update --rollback      LU14: put the .prev copies back
 #   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
-#   mind-checkin watch time every:30m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
+#   mind-checkin watch time every:60m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
 #   mind-checkin unwatch ID | watches | wait ID [--max D] [--after SEQ]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background);
 #                                              BT53: --after SEQ also returns on a repeating watch's next tick (its seq above SEQ), at once on a missed one
 #   mind-checkin token ORIGIN [launcher]     run by mind-relay (BT16) and mind-launcher (FS7): prints an access token, refreshing it when needed
@@ -2577,7 +2577,7 @@ HOOK_FRESH=600
 # scripts/pm-plugin-sync, so any sync of this change is at or above it.
 TICKS_GEN=1796142000
 cmd_watch() {
-  [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin] (a regular wake: $dir/bin/mind-checkin watch time every:30m --until 1d)"
+  [ $# -ge 2 ] || die "usage: mind-checkin watch <job|decision|pr|deploy|time> <target> [--until 2h] [--note text] [--task id] [--mind origin] (a regular wake: $dir/bin/mind-checkin watch time every:60m --until 1d)"
   kind=$1; target=$2; shift 2
   until=; note=; task=; wmind=
   while [ $# -gt 0 ]; do
@@ -2600,9 +2600,9 @@ cmd_watch() {
       [Ee][Vv][Ee][Rr][Yy]:*)
         _ev=${target#*:}; _eu=${_ev#"${_ev%?}"}; _en=${_ev%?}
         _en=${_en#"${_en%%[!0]*}"}
-        case $_en in ''|*[!0-9]*) die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:30m" ;; esac
-        [ ${#_en} -le 5 ] || die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:30m"
-        case $_eu in m|M) _em=$_en ;; h|H) _em=$((_en * 60)) ;; *) die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:30m" ;; esac
+        case $_en in ''|*[!0-9]*) die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:60m" ;; esac
+        [ ${#_en} -le 5 ] || die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:60m"
+        case $_eu in m|M) _em=$_en ;; h|H) _em=$((_en * 60)) ;; *) die "a repeating target is every:<n>m or every:<n>h, from 15 minutes to 24 hours, for example every:60m" ;; esac
         { [ "$_em" -ge 15 ] && [ "$_em" -le 1440 ]; } || die "a repeating watch wakes every 15 minutes to 24 hours (every:15m to every:24h)"
         target=every:${_em}m; repeat=1 ;;
     esac
@@ -2624,7 +2624,7 @@ cmd_watch() {
   sock_key || :
   # At most 20 open watch ids a session: refuse the 21st rather than drop the oldest.
   if { [ -n "$wsid" ] || [ -n "$HK" ]; } && [ "$(open_watch_ids "$wsid" "$HK" | grep -c .)" -ge 20 ]; then
-    die "this session already holds 20 open watches. Remove one with: $dir/bin/mind-checkin unwatch <id>. For a regular wake use one repeating watch: $dir/bin/mind-checkin watch time every:30m --until 1d"
+    die "this session already holds 20 open watches. Remove one with: $dir/bin/mind-checkin unwatch <id>. For a regular wake use one repeating watch: $dir/bin/mind-checkin watch time every:60m --until 1d"
   fi
   # BT53: a relay older than the repeating watch would never wake on a tick (it would be woken in a loop or not at all): refuse before anything is set.
   # No relay yet (the first watch of a session with no binding starts one from the installed scripts, which are this version) is let through.

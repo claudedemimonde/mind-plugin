@@ -239,6 +239,8 @@ function wend(rep,u,kind,target,  x,y){x=iso2ep(rep)
   return x}
 function bs(w,u,live,tg,rep){printf "L {\"at\":%.0f,\"type\":\"backstop\",\"until\":%.0f,\"wid\":\"%s\",\"live\":%d,\"rep\":%d,\"target\":\"%s\"}\n",NOW,u,w,live,rep,clean(tg,80)}
 function isrep(k,t){return (tolower(k)=="time"&&tolower(t) ~ /^every:[0-9]+[mh]$/)}
+function isshort(k,t,  n,u){t=tolower(t);if(tolower(k)!="time"||t !~ /^every:[0-9]+[mh]$/)return 0;u=substr(t,length(t),1);n=substr(t,7,length(t)-7)+0;if(u=="h")n*=60;return n<60}
+function nudge(k,t){return isshort(k,t)?"Owner standard: routine check-ins every:60m; a job, pr or decision watch already wakes you at once.":""}
 function rec1(ty,w){printf "L {\"at\":%.0f,\"type\":\"%s\",\"wid\":\"%s\"}\n",NOW,ty,w}
 function agchk(r,  x){sub(/^[ \t\n\r]+/,"",r);if(substr(r,1,1)!="{")return 0;ld(r);if(!members(1))return 0
   x=rv("error");if(x!=""&&x!="null"&&x!="false"&&x!="\"\"")AGERR=1
@@ -286,7 +288,7 @@ function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qa
   if(!cnt)exit
   printf "L {\"at\":%.0f,\"type\":\"nudged\"}\n",NOW
   mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"
-  print "B BACKSTOP NEEDED: you launched " cnt " thing(s) in the last 24 h and no repeating time watch is live (a job, pr or one-shot watch is not a backstop): " clean(names,600) ". Before ending the turn, set ONE backstop (owner rule 2026-12-07): " mc " watch time every:30m --until <longest wait> --note \047check <ids> are alive\047 (or the Mind watch tool, kind time, target every:30m). On each tick, check that every awaited item is still running or done (ListAgents, get_job, gh run list), not only whether a result arrived. If nothing is awaited any more, say so and end the turn. This is asked once for these launches."
+  print "B BACKSTOP NEEDED: you launched " cnt " thing(s) in the last 24 h and no repeating time watch is live (a job, pr or one-shot watch is not a backstop): " clean(names,600) ". Before ending the turn, set ONE backstop (owner rule 2026-12-07): " mc " watch time every:60m --until <longest wait> --note \047check <ids> are alive\047 (or the Mind watch tool, kind time, target every:60m). On each tick, check that every awaited item is still running or done (ListAgents, get_job, gh run list), not only whether a result arrived. If nothing is awaited any more, say so and end the turn. This is asked once for these launches."
   exit}
 BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__";mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"}
 NR==1{s=$0}
@@ -329,6 +331,7 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     w=grab(tr,BQ "watchId" BQ " *: *" BQ "[A-Za-z0-9_-]+")
     if(w==""||length(w)>64||!rec)exit
     bs(w,wend(grab(tr,BQ "until" BQ " *: *" BQ "[0-9TZtz:.+-]+"),wu,wk,wt),1,wk " " wt,isrep(wk,wt))
+    if(nudge(wk,wt)!="")print "C " nudge(wk,wt)
     exit}
   if(t==P "get_build_capacity"){
     if(err||!rec)exit
@@ -348,7 +351,8 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     w=substr(so,RSTART+6,RLENGTH-12);if(length(w)>64)exit
     live=(index(so,"relay: not live")?0:1)
     bs(w,wend("",un,A[1],A[2]),live,A[1] " " A[2],isrep(A[1],A[2]))
-    if(!live)print "C BACKSTOP NOT LIVE: watch " w " is set, but the relay is not live here, so it cannot wake this session by itself. Run the wait command the watch printed (" mc " wait " w ") in the background now (Bash run_in_background); until then nothing holds this wait."
+    if(!live)print "C BACKSTOP NOT LIVE: watch " w " is set, but the relay is not live here, so it cannot wake this session by itself. Run the wait command the watch printed (" mc " wait " w ") in the background now (Bash run_in_background); until then nothing holds this wait." (nudge(A[1],A[2])!="" ? " " nudge(A[1],A[2]) : "")
+    else if(nudge(A[1],A[2])!="")print "C " nudge(A[1],A[2])
     exit}
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+unwatch[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(length(w)<=64)rec1("unwatch",w);exit}
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+wait[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(rib=="true"&&length(w)<=64)rec1("waiter",w);exit}
@@ -458,8 +462,12 @@ END{v="";if(T["agent-name"]!="")v=T["agent-name"];else if(T["custom-title"]!="")
       fi ;;
     esac
   fi
+  # Q1a: the session link. The plugin's .mcp.json sends no X-Mind-Session-Url header any more (a per-session header value changes the key
+  # Claude Code stores the Mind sign-in under, so every Remote Control session had to sign in again), so the link is added here instead:
+  # url https://claude.ai/code/<id> when CLAUDE_CODE_BRIDGE_SESSION_ID matches ^session_[A-Za-z0-9]{10,64}$ (checked in the C-locale awk
+  # below), else no url. An agent's own session.url is kept.
   # Stage C: put the session in tool_input. Everything else in the input is copied byte for byte.
-  _out=$(printf '%s' "$input" | MIND_NAME="$name" MIND_SID="$sid" LC_ALL=C awk "$_lib"'
+  _out=$(printf '%s' "$input" | MIND_NAME="$name" MIND_SID="$sid" MIND_BRIDGE="${CLAUDE_CODE_BRIDGE_SESSION_ID:-}" LC_ALL=C awk "$_lib"'
 BEGIN{RS="\001"}
 NR==1{s=$0}
 END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit
@@ -467,7 +475,9 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit
   ti=substr(s,MS[k],ME[k]-MS[k]+1)
   load(ti);if(!members(1))exit
   for(k=1;k<=MN;k++)if(keyesc(k))exit
-  new="{\"name\":\"" ENVIRON["MIND_NAME"] "\",\"id\":\"" ENVIRON["MIND_SID"] "\"}"
+  b=ENVIRON["MIND_BRIDGE"];r=substr(b,9);burl=""
+  if(substr(b,1,8)=="session_"&&length(r)>=10&&length(r)<=64&&r !~ /[^A-Za-z0-9]/)burl=",\"url\":\"https://claude.ai/code/" b "\""
+  new="{\"name\":\"" ENVIRON["MIND_NAME"] "\",\"id\":\"" ENVIRON["MIND_SID"] "\"" burl "}"
   k=find("session");if(k<0)exit
   if(k==0){ # none: right after the opening brace, with a comma only when the object has a member
     out=substr(ti,1,1) "\"session\":" new (MN>0?",":"") substr(ti,2)
@@ -480,7 +490,7 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit
         if(a>0&&C[MS[a]]=="\""){
           nn=substr(v,MS[a],ME[a]-MS[a]+1)
           nw="{\"name\":" nn ",\"id\":\"" ENVIRON["MIND_SID"] "\""
-          if(u>0){uv=substr(v,MS[u],ME[u]-MS[u]+1);if(uv=="null"||substr(uv,1,1)=="\"")nw=nw ",\"url\":" uv}
+          if(u>0){uv=substr(v,MS[u],ME[u]-MS[u]+1);if(uv=="null"||substr(uv,1,1)=="\"")nw=nw ",\"url\":" uv}else nw=nw burl
           new=nw "}"}}}
     out=substr(ti,1,ms-1) new substr(ti,me+1)}
   printf "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":%s}}\n",out}' 2>/dev/null) || exit 0
