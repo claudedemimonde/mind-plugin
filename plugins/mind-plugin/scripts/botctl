@@ -300,6 +300,9 @@ cmd_check() {
     local t; t=$(security find-generic-password -s "$SA_LABEL" -w 2>/dev/null || true)
     [ -z "$t" ] || export OP_SERVICE_ACCOUNT_TOKEN="$t"
   fi
+  # A service account never needs the desktop app; without this, every op call below looks inside
+  # 1Password's app container and macOS asks '"op" would like to access data from other apps' each time.
+  [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ] || export OP_BIOMETRIC_UNLOCK_ENABLED=false
   if command -v op >/dev/null 2>&1 && op whoami >/dev/null 2>&1; then OP_UP=1; fi
   local id out
   for id in $(registry_ids); do check_one "$id"; done
