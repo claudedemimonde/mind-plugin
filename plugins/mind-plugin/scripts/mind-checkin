@@ -365,6 +365,34 @@ hello_chars() { _c1=$(printf '%s' "$1" | tr -d '\200-\277' | wc -c); _c2=$(print
 hjs() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 cq() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 hello_on() { [ "$(rd "$dir/hello" | head -n 1)" = on ]; }
+# BS3 repo fallback: stdin is the transcript tail; MIND_REPOS names this machine's list of Mind repos (lower-case owner/name lines); MIND_CWD is the
+# session's cwd. Counts, per listed repo, its mentions as owner/name (github.com/owner/name included, a ".git" after it too) with no other name
+# character on either side, and
+# as the path segment <cwd>/<name>/; prints the most-mentioned repo, and nothing on a tie or when none is mentioned.
+HELLO_REPO_AWK='
+function cnt(s, p, edge,   n, i, from, c, b) {
+  n = 0; from = 1
+  while ((i = index(substr(s, from), p)) > 0) {
+    i += from - 1
+    c = substr(s, i + length(p), 1); b = (i > 1) ? substr(s, i - 1, 1) : ""
+    if (!edge || (c !~ /^[a-z0-9_-]$/ && b !~ /^[a-z0-9._-]$/)) n++
+    from = i + length(p)
+  }
+  return n
+}
+BEGIN {
+  f = ENVIRON["MIND_REPOS"]; cwd = tolower(ENVIRON["MIND_CWD"]); sub(/\/+$/, "", cwd)
+  while ((getline l < f) > 0) {
+    l = tolower(l); sub(/\r$/, "", l)
+    if (l ~ /^[a-z0-9._-]+\/[a-z0-9._-]+$/) { r[l] = 0; nm = l; sub(/^[^\/]*\//, "", nm); seg[l] = (cwd == "") ? "" : cwd "/" nm "/" }
+  }
+  close(f)
+}
+{ s = tolower($0); for (k in r) { r[k] += cnt(s, k, 1); if (seg[k] != "") r[k] += cnt(s, seg[k], 0) } }
+END { best = ""; top = 0; tie = 0
+  for (k in r) { if (r[k] > top) { top = r[k]; best = k; tie = 0 } else if (r[k] == top && top > 0) tie = 1 }
+  if (top > 0 && !tie) print best
+}'
 
 # mind-checkin hello-send SESSION: run by the hook, detached, at most once per 5 minutes per session (the hook keeps the stamp). The cwd and the transcript
 # path come in MIND_HELLO_CWD / MIND_HELLO_TP. Per signed-in origin: step 1 (the session, its repo and branch); only when the answer says known:true, step 2
@@ -391,7 +419,17 @@ cmd_hello_send() {
     _b=$(git -c core.fsmonitor=false -C "$_cwd" symbolic-ref --short -q HEAD 2>/dev/null | head -n 1)
     [ -z "$_b" ] || { _b=$(hello_clean "$_b" 200); [ -z "$_b" ] || { _e=$(hjs "$_b"); branch="\"$_e\""; }; }
   fi
-  # No GitHub repo: no Mind can know the session (the server's step 1 needs owner/name), so nothing goes out, not even the branch.
+  _tpok=
+  case $_tp in /*.jsonl|[A-Za-z]:/*.jsonl) [ -f "$_tp" ] && [ -r "$_tp" ] && _tpok=1 ;; esac
+  # The cwd is no GitHub repo (a session started in a folder that holds many repos, such as ~/src): the repo the session works on, read from the
+  # transcript tail (the last 256 KB): the one of this machine's Mind repos ($dir/repos) mentioned most, as owner/name, github.com/owner/name or the
+  # path segment <cwd>/<name>/ (HELLO_REPO_AWK). A tie or no mention: no repo. The branch stays null: the cwd's branch is not that repo's. Read on
+  # this machine only, and what goes out is a repo name from the Mind's own list, so this needs no "hello on". A cwd that is a repo always wins.
+  if [ "$repo" = null ] && [ -n "$_tpok" ] && [ -s "$dir/repos" ]; then
+    _r=$(tail -c 262144 "$_tp" 2>/dev/null | MIND_REPOS="$dir/repos" MIND_CWD="$_cwd" awk "$HELLO_REPO_AWK" 2>/dev/null | head -n 1)
+    case $_r in ''|*[!a-z0-9._/-]*) ;; */*) branch=null; repo="\"$_r\"" ;; esac
+  fi
+  # Still no GitHub repo: no Mind can know the session (the server's step 1 needs owner/name), so nothing goes out, not even the branch.
   [ "$repo" != null ] || return 0
   # machine: the launcher's id, else the host name.
   _m=$(rd "$dir/machine-id" | head -n 1)
@@ -408,8 +446,6 @@ cmd_hello_send() {
   _fold=$(hello_clean "$(printf '%s' "$_base" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')" 61)
   [ -n "$_fold" ] && [ "$(hello_chars "$_fold")" -le 60 ] || _fold="Claude Code session"
   title=$_fold; snippet=
-  _tpok=
-  case $_tp in /*.jsonl|[A-Za-z]:/*.jsonl) [ -f "$_tp" ] && [ -r "$_tp" ] && _tpok=1 ;; esac
   if hello_on && [ -n "$_tpok" ]; then
     _size=$(wc -c < "$_tp" 2>/dev/null) || _size=0
     _cut=0; [ "$_size" -gt 262144 ] && _cut=1
