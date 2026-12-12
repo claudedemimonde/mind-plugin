@@ -200,7 +200,9 @@ function unesc(r,  o,p,c){o="";while((p=index(r,"\\"))>0){c=substr(r,p+1,1)
 #     `wait-stop` on a lead (a live repeating watch, and a get_build_capacity read or an add_backlog in the ledger; a request_* launch
 #     alone is not a lead) blocks (once per 25 min) when it has not read
 #     get_build_capacity in 45 min, or the last read showed free slots and nothing was queued since and the last message has no line
-#     starting "FILL: " (a FILL line is recorded as type fill).
+#     starting "FILL: " (a FILL line is recorded as type fill). A fresh (under 70 min) lead-tick verdict file
+#     (${MIND_FILL_VERDICT:-~/.claude/lead-tick/fill-verdict.json}) also passes it, when every entry of its "goals" is "fed", or "blocked" with a
+#     non-empty "reason"; a missing, stale, malformed or otherwise-failing file changes nothing.
 _wlib='
 function ld(s){CUR=s;return load(s)}
 function rv(key,  k){k=find(key);if(k<=0)return "";return substr(CUR,MS[k],ME[k]-MS[k]+1)}
@@ -250,6 +252,29 @@ function agchk(r,  x){sub(/^[ \t\n\r]+/,"",r);if(substr(r,1,1)!="{")return 0;ld(
   return 1}
 function lnum(l,k,  m){if(!match(l,"\"" k "\":[0-9]+"))return 0;m=substr(l,RSTART,RLENGTH);sub(/.*:/,"",m);return m+0}
 function lstr(l,k,  m){if(!match(l,"\"" k "\":\"[^\"]*\""))return "";m=substr(l,RSTART,RLENGTH);sub(/^"[^"]*":"/,"",m);return substr(m,1,length(m)-1)}
+function vok(  f,l,t,k,at,age,G,n,i,s0,e,ok,st,rs,O,OE,np,j){
+  f=ENVIRON["VERDICT"];if(f=="")return 0
+  t="";RS="\n";while((getline l < f)>0){t=t l "\n";if(length(t)>1048576){close(f);return 0}};close(f)
+  if(t=="")return 0
+  ld(t);i=ws(1);if(!members(i))return 0
+  k=find("at");if(k<=0||C[MS[k]]!="\"")return 0
+  at=iso2ep(jdec(rv("at")));if(at<=0)return 0
+  age=NOW-at;if(age<0||age>=4200)return 0
+  k=find("goals");if(k<=0||C[MS[k]]!="[")return 0
+  G=rv("goals");ld(G);i=ws(2);np=0
+  if(C[i]=="]")return 0
+  while(i<=NC){e=skipval(i);if(!e)return 0;np++;O[np]=substr(G,i,e-i);i=ws(e)
+    if(C[i]==","){i=ws(i+1);continue}
+    if(C[i]=="]")break
+    return 0}
+  for(j=1;j<=np;j++){ld(O[j]);if(!members(1))return 0
+    k=find("goalId");if(k<=0||C[MS[k]]!="\"")return 0
+    if(length(jdec(rv("goalId")))==0)return 0
+    st=jdec(rv("status"))
+    if(st=="fed")continue
+    if(st!="blocked")return 0
+    rs=jdec(rv("reason"));if(rv("reason")==""||substr(rv("reason"),1,1)!="\""||rs ~ /^[ \t\n\r]*$/)return 0}
+  return 1}
 function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat){
   if(ev!=""&&ev!="Stop")exit
   if(rv("stop_hook_active")=="true"||sa!=""||sid=="")exit
@@ -280,6 +305,7 @@ function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qa
     if(cat==0||NOW-cat>2700)why="you have not called get_build_capacity in the last 45 minutes (one per watch tick)"
     else if(cfree>0&&qat<cat&&fat<cat&&!curfill)why="get_build_capacity showed " cfree " free build slot(s) and you queued nothing since"
     if(why=="")exit
+    if(vok()){printf "L {\"at\":%.0f,\"type\":\"fill\"}\n",NOW;exit}
     printf "L {\"at\":%.0f,\"type\":\"fillnudged\"}\n",NOW
     print "B FILL GATE: " why ". Owner rule 2026-12-09: on every watch tick call get_build_capacity; with free PCs, queue work now (request_work, or add_backlog items for the pool fill), or write one line starting FILL: <why every free PC is better left idle>. An idle PC with needed work waiting is the failure. Do that before ending the turn."
     exit}
@@ -379,7 +405,7 @@ if [ "$mode" = wait-post ] || [ "$mode" = wait-stop ]; then
   now=$(date +%s); case $now in ''|*[!0-9]*) exit 0 ;; esac
   # The command the Stop reason names: the installed mind-checkin (single-quoted, so a home folder with a space still works), else the bare name.
   _mc="'$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"; [ -f "$bin/mind-checkin" ] && _mc="sh '$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"
-  _w=$(printf '%s' "$input" | NOW=$now WAITS=$waits MODE=$mode MC=$_mc LC_ALL=C awk "$_lib$_wlib" 2>/dev/null) || _w=
+  _w=$(printf '%s' "$input" | NOW=$now WAITS=$waits VERDICT=${MIND_FILL_VERDICT-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/lead-tick/fill-verdict.json} MODE=$mode MC=$_mc LC_ALL=C awk "$_lib$_wlib" 2>/dev/null) || _w=
   [ -n "$_w" ] || exit 0
   _sid=$(printf '%s\n' "$_w" | sed -n 's/^S //p' | head -n 1)
   case $_sid in ''|*[!A-Za-z0-9_-]*) _sid= ;; esac
