@@ -275,7 +275,7 @@ function vok(  f,l,t,k,at,age,G,n,i,s0,e,ok,st,rs,O,OE,np,j){
     if(st!="blocked")return 0
     rs=jdec(rv("reason"));if(rv("reason")==""||substr(rv("reason"),1,1)!="\""||rs ~ /^[ \t\n\r]*$/)return 0}
   return 1}
-function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat){
+function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat){
   if(ev!=""&&ev!="Stop")exit
   if(rv("stop_hook_active")=="true"||sa!=""||sid=="")exit
   f=ENVIRON["WAITS"] "/" sid ".jsonl";n=0;RS="\n"
@@ -290,6 +290,8 @@ function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qa
     else if(ty=="waiter"){WS[w]=1;if(w in BU)BL[w]=1}
     else if(ty=="unwatch"){if(w in BU)delete BU[w]}
     else if(ty=="clear"){for(w in BU)delete BU[w]}
+    else if(ty=="watch429"){if(at>w429)w429=at}
+    else if(ty=="cron")cron=1
     else if(ty=="nudged")n=0}
   close(f)
   for(w in BU)if(BU[w]>NOW&&BL[w]&&KR[w])lead=1
@@ -309,14 +311,16 @@ function stop(  f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qa
     printf "L {\"at\":%.0f,\"type\":\"fillnudged\"}\n",NOW
     print "B FILL GATE: " why ". Owner rule 2026-12-09: on every watch tick call get_build_capacity; with free PCs, queue work now (request_work, or add_backlog items for the pool fill), or write one line starting FILL: <why every free PC is better left idle>. An idle PC with needed work waiting is the failure. Do that before ending the turn."
     exit}
+  if(cron)exit # a session cron is a backstop too (a 429 on a new watch changes nothing)
   cnt=0;names=""
   for(i=1;i<=n;i++){cnt++;if(cnt<=8)names=names (names==""?"":", ") LI[i]}
   if(!cnt)exit
   printf "L {\"at\":%.0f,\"type\":\"nudged\"}\n",NOW
   mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"
+  if(w429>0){print "B BACKSTOP NEEDED: the watch call answered HTTP 429 (too many watches), you launched " cnt " thing(s) in the last 24 h, and no repeating time watch is live and no session cron exists: " clean(names,600) ". Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches), then set ONE backstop: " mc " watch time every:60m --until <longest wait> (or the Mind watch tool, kind time, target every:60m), or create a session cron (CronCreate). If nothing is awaited any more, say so and end the turn. This is asked once for these launches.";exit}
   print "B BACKSTOP NEEDED: you launched " cnt " thing(s) in the last 24 h and no repeating time watch is live (a job, pr or one-shot watch is not a backstop): " clean(names,600) ". Before ending the turn, set ONE backstop (owner rule 2026-12-07): " mc " watch time every:60m --until <longest wait> --note \047check <ids> are alive\047 (or the Mind watch tool, kind time, target every:60m). On each tick, check that every awaited item is still running or done (ListAgents, get_job, gh run list), not only whether a result arrived. If nothing is awaited any more, say so and end the turn. This is asked once for these launches."
   exit}
-BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__";mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"}
+BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__";cr="";mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"}
 NR==1{s=$0}
 END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
   ld(s);if(!members(ws(1)))exit
@@ -352,6 +356,7 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     printf "L {\"at\":%.0f,\"type\":\"launch\",\"tool\":\"%s\",\"id\":\"%s\",\"desc\":\"%s\"}\n",NOW,clean(short,60),ids,clean(desc,80)
     exit}
   if(t==P "watch"){
+    if(err&&index(tr,"HTTP 429")){if(rec)rec1("watch429","");print "C WATCH LIMIT: the Mind watch call answered HTTP 429 (too many watches). Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches) and set the watch again; an open repeating time watch or a session cron already holds this wait.";exit}
     if(err){print "C BACKSTOP NOT SET: the Mind watch call failed: " snip(tr) " -- No watch holds this wait. Fix the cause and set the watch again before you end the turn.";exit}
     if(match(tr,BQ "state" BQ " *: *" BQ "fired"))exit
     w=grab(tr,BQ "watchId" BQ " *: *" BQ "[A-Za-z0-9_-]+")
@@ -367,19 +372,22 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     exit}
   if(t==P "add_backlog"){if(!err&&rec)printf "L {\"at\":%.0f,\"type\":\"queued\"}\n",NOW;exit}
   if(t==P "unwatch"){if(rec&&!err&&wwid ~ /^[A-Za-z0-9_-]+$/&&length(wwid)<=64)rec1("unwatch",wwid);exit}
-  if(t!="Bash"||!rec||err)exit
+  if(t==cr "CronCreate"){if(rec&&!err)rec1("cron","");exit}
+  if(t!="Bash"||!rec)exit
   c=cmd;gsub(/["\047\\]/,"",c);gsub(/[\t\n\r]/," ",c)
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+watch([^A-Za-z0-9_-]|$)/)){
     rest=substr(c,RSTART+RLENGTH);if(match(rest,/[;&|)<>`]/))rest=substr(rest,1,RSTART-1)
     n=split(rest,A," ");un=""
     for(i=1;i<=n;i++){if(A[i]=="--until"&&i<n)un=A[i+1];else if(index(A[i],"--until=")==1)un=substr(A[i],9)}
-    if(!match(so,/watch [A-Za-z0-9_-]+: open/))exit
+    if(!match(so,/watch [A-Za-z0-9_-]+: open/)){if(index(tr,"HTTP 429")){rec1("watch429","");print "C WATCH LIMIT: the watch call answered HTTP 429 (too many watches). Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches) and set the watch again; an open repeating time watch or a session cron already holds this wait."};exit}
+    if(err)exit
     w=substr(so,RSTART+6,RLENGTH-12);if(length(w)>64)exit
     live=(index(so,"relay: not live")?0:1)
     bs(w,wend("",un,A[1],A[2]),live,A[1] " " A[2],isrep(A[1],A[2]))
     if(!live)print "C BACKSTOP NOT LIVE: watch " w " is set, but the relay is not live here, so it cannot wake this session by itself. Run the wait command the watch printed (" mc " wait " w ") in the background now (Bash run_in_background); until then nothing holds this wait." (nudge(A[1],A[2])!="" ? " " nudge(A[1],A[2]) : "")
     else if(nudge(A[1],A[2])!="")print "C " nudge(A[1],A[2])
     exit}
+  if(err)exit
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+unwatch[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(length(w)<=64)rec1("unwatch",w);exit}
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+wait[ ]+[A-Za-z0-9_-]+/)){w=substr(c,RSTART,RLENGTH);sub(/.* /,"",w);if(rib=="true"&&length(w)<=64)rec1("waiter",w);exit}
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+watches([^A-Za-z0-9_-]|$)/)){
