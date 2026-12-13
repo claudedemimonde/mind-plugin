@@ -26,14 +26,18 @@
 #   id, platform, kind, purpose, secret, used_by, rotate, rotate_url, probe, old_dies_on_rotate, machine, username, created,
 #   state (status, expires, rotated, history): DESIGN.md BI2. Key items live in vault BOTCTL_VAULT (default Bots); accounts in
 # BOTCTL_ACCOUNT_VAULT (default Bots-Accounts), which the daily check's read-only service account cannot read (Keychain label
-# BOTCTL_SA_LABEL, default botctl-op-sa). Per-user files go in BOTCTL_STATE_DIR (default ~/.config/botctl). The Mind side
+# BOTCTL_SA_LABEL; unset: botctl-op-sa if that item exists, else op-service-account, the label op-agent uses). Per-user files go in BOTCTL_STATE_DIR (default ~/.config/botctl). The Mind side
 # (botctl-mind): BOTCTL_MIND_URL, BOTCTL_MIND_ID, Keychain label BOTCTL_MIND_LABEL (default botctl-mind-report).
 set -euo pipefail
 BOTCTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 VAULT=${BOTCTL_VAULT:-Bots}
 ACCT_VAULT=${BOTCTL_ACCOUNT_VAULT:-Bots-Accounts}
-SA_LABEL=${BOTCTL_SA_LABEL:-botctl-op-sa}
+SA_LABEL=${BOTCTL_SA_LABEL:-}
+if [ -z "$SA_LABEL" ]; then
+  SA_LABEL=botctl-op-sa
+  security find-generic-password -s botctl-op-sa >/dev/null 2>&1 || ! security find-generic-password -s op-service-account >/dev/null 2>&1 || SA_LABEL=op-service-account
+fi
 STATE=${BOTCTL_STATE_DIR:-$HOME/.config/botctl}
 LABEL=com.projectmind.botctl-check
 die() { echo "botctl: $*" >&2; exit 1; }
