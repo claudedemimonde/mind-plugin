@@ -195,8 +195,8 @@ function unesc(r,  o,p,c){o="";while((p=index(r,"\\"))>0){c=substr(r,p+1,1)
 #     repeating backstop: {"decision":"block"} once, naming the installed mind-checkin, and the
 #     ask is recorded so the same launches are never asked about again. stop_hook_active, a hook_event_name other than Stop (SubagentStop),
 #     or an agent_id: nothing.
-#   - FF5 fill gate (owner 2026-12-09, on by default; DESIGN.md FF5): `wait-post` also records get_build_capacity (type capacity, the sum of
-#     its buildCapacity numbers) and add_backlog (type queued); request_work/request_test_run/request_experiment launches count as queued.
+#   - FF5 fill gate (owner 2026-12-09, on by default; DESIGN.md FF5): `wait-post` also records get_build_capacity (type capacity, its freeJobSlots; else slotsTotal - slotsBusy;
+#     else the sum of its buildCapacity numbers: that is only the caller's own next jobs, never the fleet's free slots) and add_backlog (type queued); request_work/request_test_run/request_experiment launches count as queued.
 #     `wait-stop` on a lead (a live repeating watch, and a get_build_capacity read or an add_backlog in the ledger; a request_* launch
 #     alone is not a lead) blocks (once per 25 min) when it has not read
 #     get_build_capacity in 45 min, or the last read showed free slots and nothing was queued since and the last message has no line
@@ -367,7 +367,10 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
   if(t==P "get_build_capacity"){
     if(err||!rec)exit
     x=tr;f=0;k=0
-    while(match(x,BQ "buildCapacity" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);x=substr(x,RSTART+RLENGTH);sub(/.*: */,"",m);f+=m;k++}
+    if(match(x,BQ "freeJobSlots" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);sub(/.*: */,"",m);f=m+0;k=1}
+    else if(match(x,BQ "slotsTotal" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);sub(/.*: */,"",m);st=m+0
+      if(match(x,BQ "slotsBusy" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);sub(/.*: */,"",m);f=st-m;if(f<0)f=0;k=1}}
+    if(!k)while(match(x,BQ "buildCapacity" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);x=substr(x,RSTART+RLENGTH);sub(/.*: */,"",m);f+=m;k++}
     if(k)printf "L {\"at\":%.0f,\"type\":\"capacity\",\"free\":%d}\n",NOW,f
     exit}
   if(t==P "add_backlog"){if(!err&&rec)printf "L {\"at\":%.0f,\"type\":\"queued\"}\n",NOW;exit}
