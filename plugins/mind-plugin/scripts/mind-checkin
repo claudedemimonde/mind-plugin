@@ -25,7 +25,7 @@
 #   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
 #   mind-checkin watch time every:60m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
-#   mind-checkin unwatch ID | watches | wait ID [--max D] [--after SEQ]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background);
+#   mind-checkin unwatch ID [--force] | watches | wait ID [--max D] [--after SEQ]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background);
 #                                              BT53: --after SEQ also returns on a repeating watch's next tick (its seq above SEQ), at once on a missed one
 #   mind-checkin token ORIGIN [launcher]     run by mind-relay (BT16) and mind-launcher (FS7): prints an access token, refreshing it when needed
 #   mind-checkin install --launcher [--url ORIGIN] [--no-auto-update]   Mac only (FS6-FS7): sign in for mind:launcher and start the launchd agent
@@ -2709,6 +2709,8 @@ cmd_watch() {
   fi
   # WU2: the relay's own id, for grouping only. Not sent with no socket key (the not-live path: no relay can poll it).
   if [ -n "$HK" ] && machine_id; then _body="$_body,\"relayId\":\"m$MID-$HK\""; fi
+  # The creating session, so `unwatch` removes only this session's watches.
+  [ -z "$wsid" ] || _body="$_body,\"sessionId\":\"$wsid\""
   _body="$_body}"
   hreq POST "$ORIGIN/api/v1/watches" "$(printf '%s' "$_body" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
   case $CODE in 2??) ;; *) watch_refused "$CODE" ;; esac
@@ -2777,11 +2779,25 @@ watch_say() { for _l in "$@"; do [ -z "$_l" ] || printf '%s\n' "$_l" 2>/dev/null
 
 cmd_unwatch() {
   need_id "${1:-}"
-  wmind=; [ "${2:-}" != --mind ] || wmind=${3:-}
-  watch_origin "$wmind"
-  hreq DELETE "$ORIGIN/api/v1/watches/$1"
-  case $CODE in 2??|404) ;; *) watch_refused "$CODE" ;; esac
+  _uwid=$1; shift
+  wmind=; _uwforce=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --mind) wmind=${2:-}; shift ;;
+      --force) _uwforce=1 ;;
+    esac
+    shift
+  done
   wsid=$(session_id)
+  watch_origin "$wmind"
+  _uwq=; [ -z "$wsid" ] || _uwq="?session=$wsid"
+  if [ -n "$_uwforce" ]; then if [ -n "$_uwq" ]; then _uwq="$_uwq&force=1"; else _uwq="?force=1"; fi; fi
+  hreq DELETE "$ORIGIN/api/v1/watches/$_uwid$_uwq"
+  case $CODE in 2??|404) ;; *) watch_refused "$CODE" ;; esac
+  if [ "$(jstr reason)" = NOT_YOUR_WATCH ]; then
+    die "watch $_uwid belongs to another session ($(jstr ownerSession)), so it was not removed. If that session has ended, run: $dir/bin/mind-checkin unwatch $_uwid --force"
+  fi
+  set -- "$_uwid"
   if [ -n "$wsid" ] && [ -f "$dir/sessions/$wsid.watches" ]; then printf 'D %s\n' "$1" >> "$dir/sessions/$wsid.watches"; fi
   if sock_key && [ -f "$dir/relays/$HK.watches" ]; then printf 'D %s\n' "$1" >> "$dir/relays/$HK.watches"; fi
   trap '' PIPE # WU1: the record is written; a closed reader may cut the output
@@ -2952,5 +2968,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac
