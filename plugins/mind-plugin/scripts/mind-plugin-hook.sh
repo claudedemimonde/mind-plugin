@@ -317,7 +317,7 @@ function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,ca
   if(!cnt)exit
   printf "L {\"at\":%.0f,\"type\":\"nudged\"}\n",NOW
   mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"
-  if(w429>0){print "B BACKSTOP NEEDED: the watch call answered HTTP 429 (too many watches), you launched " cnt " thing(s) in the last 24 h, and no repeating time watch is live and no session cron exists: " clean(names,600) ". Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches), then set ONE backstop: " mc " watch time every:60m --until <longest wait> (or the Mind watch tool, kind time, target every:60m), or create a session cron (CronCreate). If nothing is awaited any more, say so and end the turn. This is asked once for these launches.";exit}
+  if(w429>0){print "B BACKSTOP NEEDED: the watch call answered HTTP 429 (too many watches), you launched " cnt " thing(s) in the last 24 h, and no repeating time watch is live and no session cron exists: " clean(names,600) ". Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches; one left by a session that has ended: " mc " unwatch <watchId> --force), then set ONE backstop: " mc " watch time every:60m --until <longest wait> (or the Mind watch tool, kind time, target every:60m), or create a session cron (CronCreate). If nothing is awaited any more, say so and end the turn. This is asked once for these launches.";exit}
   print "B BACKSTOP NEEDED: you launched " cnt " thing(s) in the last 24 h and no repeating time watch is live (a job, pr or one-shot watch is not a backstop): " clean(names,600) ". Before ending the turn, set ONE backstop (owner rule 2026-12-07): " mc " watch time every:60m --until <longest wait> --note \047check <ids> are alive\047 (or the Mind watch tool, kind time, target every:60m). On each tick, check that every awaited item is still running or done (ListAgents, get_job, gh run list), not only whether a result arrived. If nothing is awaited any more, say so and end the turn. This is asked once for these launches."
   exit}
 BEGIN{RS="\001";BQ="\\\\*\"";P="mcp__plugin_mind-plugin_mind__";cr="";mc=clean(ENVIRON["MC"],300);if(mc=="")mc="mind-checkin"}
@@ -356,7 +356,7 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     printf "L {\"at\":%.0f,\"type\":\"launch\",\"tool\":\"%s\",\"id\":\"%s\",\"desc\":\"%s\"}\n",NOW,clean(short,60),ids,clean(desc,80)
     exit}
   if(t==P "watch"){
-    if(err&&index(tr,"HTTP 429")){if(rec)rec1("watch429","");print "C WATCH LIMIT: the Mind watch call answered HTTP 429 (too many watches). Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches) and set the watch again; an open repeating time watch or a session cron already holds this wait.";exit}
+    if(err&&index(tr,"HTTP 429")){if(rec)rec1("watch429","");print "C WATCH LIMIT: the Mind watch call answered HTTP 429 (too many watches). Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches; one left by a session that has ended: " mc " unwatch <watchId> --force) and set the watch again; an open repeating time watch or a session cron already holds this wait.";exit}
     if(err){print "C BACKSTOP NOT SET: the Mind watch call failed: " snip(tr) " -- No watch holds this wait. Fix the cause and set the watch again before you end the turn.";exit}
     if(match(tr,BQ "state" BQ " *: *" BQ "fired"))exit
     w=grab(tr,BQ "watchId" BQ " *: *" BQ "[A-Za-z0-9_-]+")
@@ -382,7 +382,7 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     rest=substr(c,RSTART+RLENGTH);if(match(rest,/[;&|)<>`]/))rest=substr(rest,1,RSTART-1)
     n=split(rest,A," ");un=""
     for(i=1;i<=n;i++){if(A[i]=="--until"&&i<n)un=A[i+1];else if(index(A[i],"--until=")==1)un=substr(A[i],9)}
-    if(!match(so,/watch [A-Za-z0-9_-]+: open/)){if(index(tr,"HTTP 429")){rec1("watch429","");print "C WATCH LIMIT: the watch call answered HTTP 429 (too many watches). Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches) and set the watch again; an open repeating time watch or a session cron already holds this wait."};exit}
+    if(!match(so,/watch [A-Za-z0-9_-]+: open/)){if(index(tr,"HTTP 429")){rec1("watch429","");print "C WATCH LIMIT: the watch call answered HTTP 429 (too many watches). Remove a spent watch with " mc " unwatch <watchId> (list them with " mc " watches; one left by a session that has ended: " mc " unwatch <watchId> --force) and set the watch again; an open repeating time watch or a session cron already holds this wait."};exit}
     if(err)exit
     w=substr(so,RSTART+6,RLENGTH-12);if(length(w)>64)exit
     live=(index(so,"relay: not live")?0:1)

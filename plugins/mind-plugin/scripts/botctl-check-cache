@@ -1,0 +1,40 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Sourced by cmd_check. Under launchd each op process can trigger a separate macOS
+# privacy prompt. Resolve all references together, including across vaults.
+check_cache() {
+  local refs marker template rendered
+  refs=$(jq -c '[.[] | select(.kind != "account" and .status != "retired" and
+    .status != "pending-setup" and .secret != null) |
+    select(.secret | test("[{}\r\n]") | not) | {id,secret,probe:.probe.probe}]' "$REG")
+  if [ "$refs" = '[]' ] || ! command -v op >/dev/null 2>&1; then echo '{}'; return; fi
+
+  # Frame raw values before splitting them (PEMs span lines and values need
+  # not be JSON-safe). Never interpolate template syntax from a registry.
+  marker="__botctl_${RANDOM}_${RANDOM}_${RANDOM}__"
+  # A locked op can exit before reading stdin. Finish jq first so a broken
+  # pipe cannot add a diagnostic to check --json when SIGPIPE is ignored.
+  template=$(printf '%s' "$refs" | jq -r --arg m "$marker" '
+      .[] | $m + .id + ":{{ " + .secret + " }}"') || return 1
+  if rendered=$(op inject <<< "$template" 2>&1); then
+    # An unprobed item only needs an existence check. Discard its value.
+    printf '%s' "$rendered" | jq -Rs --arg m "$marker" --argjson refs "$refs" '
+      INDEX($refs[]; .id) as $by_id |
+      split($m)[1:] | map(index(":") as $i | .[:$i] as $id |
+        {key:$id, value:(if $by_id[$id].probe then .[($i+1):] | rtrimstr("\n") else true end)}) |
+      from_entries'
+  else
+    # inject can abort the entire batch for one missing item. Attribute the
+    # error only to that reference. Unresolved peers stay unknown, no retries.
+    printf '%s' "$rendered" | jq -Rs --argjson refs "$refs" '
+      . as $error | [$refs[] | (.secret | split("/")) as $r | .secret as $ref |
+        if $error | contains("\"\($r[3])\" isn\u0027t an item in the \"\($r[2])\" vault") then
+          {key:.id,value:""}
+        elif ($error | contains($ref)) and
+             ($error | test("field .*not found|could not find field|isn\u0027t a field"; "i")) then
+          {key:.id,value:(if .probe then "" else true end)}
+        else empty end] | from_entries'
+  fi
+}

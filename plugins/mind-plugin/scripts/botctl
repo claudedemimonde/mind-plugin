@@ -268,7 +268,7 @@ level_of() { # codes -> ok|warn|fail|unknown
   case ",$1," in *,expired,*|*,probe_failed,*|*,probe_timeout,*|*,flagged,*|*,item_missing,*) echo fail ;;
     *,expires_soon,*|*,pending_setup,*) echo warn ;; *,op_unavailable,*) echo unknown ;; *) echo ok ;; esac
 }
-RES=''; OP_UP=0
+RES=''
 check_one() {
   local id=$1 e kind st ex d ref reasons='' sec rc=0 level hasp
   e=$(registry_get "$id"); kind=$(ef "$e" kind); st=$(ef "$e" status); st=${st:-active}; ex=$(ef "$e" expires); ref=$(ef "$e" secret)
@@ -284,11 +284,9 @@ check_one() {
     hasp=$(printf '%s' "$e" | jq -r '.probe.probe // empty')
     if [ "$st" != pending-setup ] && [ "$kind" != account ] && { [ -n "$hasp" ] || [ -n "$ref" ]; }; then
       if [ -z "$ref" ]; then probe_run "$e" "" || rc=$?
-      elif [ "$OP_UP" != 1 ]; then add op_unavailable
-      elif ! item_json "$(ref_vault "$ref")" "$(ref_item "$ref")" >/dev/null; then add item_missing
-      elif [ -n "$hasp" ]; then
-        sec=$(op read "$ref" 2>/dev/null || true)
-        if [ -z "$sec" ]; then add item_missing; else probe_run "$e" "$sec" || rc=$?; fi
+      elif ! sec=$(printf '%s' "$cache" | jq -er --arg id "$id" '.[$id] // empty'); then add op_unavailable
+      elif [ -z "$sec" ]; then add item_missing
+      elif [ -n "$hasp" ]; then probe_run "$e" "$sec" || rc=$?
       fi
       case $rc in 0) ;; 2) add probe_timeout ;; *) add probe_failed ;; esac
     fi
@@ -304,11 +302,10 @@ cmd_check() {
     local t; t=$(security find-generic-password -s "$SA_LABEL" -w 2>/dev/null || true)
     [ -z "$t" ] || export OP_SERVICE_ACCOUNT_TOKEN="$t"
   fi
-  # A service account never needs the desktop app; without this, every op call below looks inside
-  # 1Password's app container and macOS asks '"op" would like to access data from other apps' each time.
   [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ] || export OP_BIOMETRIC_UNLOCK_ENABLED=false
-  if command -v op >/dev/null 2>&1 && op whoami >/dev/null 2>&1; then OP_UP=1; fi
-  local id out
+  local id out cache
+  source "$BOTCTL_DIR/botctl-check-cache"
+  cache=$(check_cache)
   for id in $(registry_ids); do check_one "$id"; done
   out=$(printf '%s' "$RES" | jq -Rn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{checkedAt:$at, results:[inputs|select(length>0)|split("\t")|{id:.[0],level:.[1],reasons:(.[2]|if .=="" then [] else split(",") end),
