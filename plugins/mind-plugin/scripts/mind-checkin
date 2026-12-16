@@ -930,6 +930,7 @@ login_show() {
 # login_poll DEADLINE_EPOCH: waits for the Allow; dies on Deny, an expired code or the deadline.
 login_poll() {
   deadline=$1
+  refused_said=
   init_tmp
   sh_hdr=$(setup_header)
   while [ "$(now)" -lt "$deadline" ]; do
@@ -938,7 +939,16 @@ login_poll() {
     if [ "$CODE" = 200 ]; then break; fi
     if [ "$CODE" = 400 ]; then
       case $(jstr error) in
-        authorization_pending) ;;
+        authorization_pending)
+          # RA10: a sign-in for this code was refused. The code is still waiting; say so once and keep going.
+          if [ -z "$refused_said" ]; then
+            rd=$(jstr error_description)
+            if [ -n "$rd" ]; then
+              refused_said=1
+              rh=${rd#A sign-in for this code was refused by }; rh=${rh%.}
+              printf '%s\nIf that was you, sign in with an account on %s'"'"'s team, or stop with Ctrl-C\n' "$rd" "$rh"
+            fi
+          fi ;;
         slow_down) n=$(num "$(jnum interval)"); if [ "$n" -gt "$interval" ] && [ "$n" -le 60 ]; then interval=$n; else interval=$((interval + 5)); fi ;;
         expired_token) die "the code expired. $LOGIN_AGAIN" ;;
         access_denied) die "you chose Deny, so nothing was connected." ;;
