@@ -18,6 +18,9 @@
 #   plugins    (installed_plugins.json) print "name<TAB>installPath" for every plugin entry; name is
 #              the key up to the first @. Keys with an escape are skipped; in a path only \\ and \/ are
 #              decoded (to /), any other escape skips the entry.
+#   pin        PN1 (MIND_PIN_KIND=market, MIND_MARKET=<name>; known_marketplaces.json): print the marketplace's source.ref, else its source.sha,
+#              when it is a string. With MIND_PIN_KIND=plugin (installed_plugins.json): print "installPath<TAB>gitCommitSha" for every entry of
+#              mind-plugin@<MIND_MARKET> that has both (paths decoded as in `plugins`). The caller checks the 40-hex shape.
 #   plugin-servers  (a plugin's .mcp.json) like servers: the root's mcpServers object if it has
 #              one, else the root's object-valued members are the servers.
 #
@@ -278,7 +281,7 @@ END {
   if (hm < 0) { print "hooks appears twice" > "/dev/stderr"; exit 3 }
   hooks = hm > 0 ? CH[root, hm] : 0
   if (hooks && KIND[hooks] != "o") { print "\"hooks\" is not an object" > "/dev/stderr"; exit 3 }
-  if (mode != "servers" && mode != "plugins" && mode != "plugin-servers" && (escaped_key(root) || (hooks && escaped_key(hooks)))) { print "a key is written with an escape" > "/dev/stderr"; exit 3 }
+  if (mode != "servers" && mode != "plugins" && mode != "pin" && mode != "plugin-servers" && (escaped_key(root) || (hooks && escaped_key(hooks)))) { print "a key is written with an escape" > "/dev/stderr"; exit 3 }
 
   if (mode == "servers") {
     want = tolower(ENVIRON["MIND_ORIGIN"])
@@ -297,6 +300,38 @@ END {
     m = member(root, "mcpServers")
     if (m > 0 && KIND[CH[root, m]] == "o") print_servers(CH[root, m])
     else if (m == 0) print_servers(root)
+    exit 0
+  }
+
+  if (mode == "pin") {
+    mk = ENVIRON["MIND_MARKET"]
+    if (mk == "" || index(mk, "\\")) exit 0
+    if (ENVIRON["MIND_PIN_KIND"] == "market") {
+      m = member(root, mk)
+      if (m <= 0 || KIND[CH[root, m]] != "o") exit 0
+      sm = member(CH[root, m], "source")
+      if (sm <= 0 || KIND[CH[CH[root, m], sm]] != "o") exit 0
+      so = CH[CH[root, m], sm]
+      for (w = 1; w <= 2; w++) {
+        rm = member(so, w == 1 ? "ref" : "sha")
+        if (rm > 0 && KIND[CH[so, rm]] == "s") { print V[CH[so, rm]]; exit 0 }
+      }
+      exit 0
+    }
+    pm = member(root, "plugins")
+    if (pm <= 0 || KIND[CH[root, pm]] != "o") exit 0
+    am = member(CH[root, pm], "mind-plugin@" mk)
+    if (am <= 0 || KIND[CH[CH[root, pm], am]] != "a") exit 0
+    arr = CH[CH[root, pm], am]
+    for (j = 1; j <= N[arr]; j++) {
+      ent = CH[arr, j]
+      if (KIND[ent] != "o") continue
+      im = member(ent, "installPath"); gm = member(ent, "gitCommitSha")
+      if (im > 0 && gm > 0 && KIND[CH[ent, im]] == "s" && KIND[CH[ent, gm]] == "s") {
+        ip = path_decode(V[CH[ent, im]])
+        if (ip != "" && V[CH[ent, gm]] !~ /[\\\t]/) print ip "\t" V[CH[ent, gm]]
+      }
+    }
     exit 0
   }
 

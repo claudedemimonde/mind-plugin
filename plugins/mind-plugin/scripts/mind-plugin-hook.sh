@@ -548,9 +548,122 @@ have=; want=
 [ -f "$src/.files-gen" ] && read -r want < "$src/.files-gen"
 want=${want:-0 0 0}
 
+# PN1-PN3 (ALT-18059): a pinned plugin keeps bin at exactly the pinned commit. The active copy is the installed_plugins.json entry of
+# mind-plugin@<m> whose installPath is this shim's CLAUDE_PLUGIN_ROOT (<config>/plugins/cache/<m>/mind-plugin/<ver>), for m in the two allow-listed
+# marketplaces. It is pinned when known_marketplaces.json gives <m> a source.ref (or source.sha) of 40 hex and the entry's gitCommitSha equals it.
+# bin/.pin = "<m> <sha40> <config dir>" is written here and removed only by `mind-checkin pin off`. While it exists only a shim whose active copy is
+# pinned at the recorded commit (or at a newer one: a bigger gen, or the same gen and the same files) copies, and then whenever bin differs from its files, after each file has the
+# git blob id the marketplace checkout names for that commit.
+pin_norm() { case $1 in [A-Za-z]:/*) cygpath -u "$1" 2>/dev/null || printf '%s' "$1" ;; *) printf '%s' "$1" ;; esac; }
+# pin_parse: 0 when CLAUDE_PLUGIN_ROOT has the shape of a Claude Code cache copy; sets PIN_RT, PIN_CFG, PIN_M.
+pin_parse() {
+  PIN_RT=; PIN_CFG=; PIN_M=
+  [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] || return 1
+  _pr=$(printf '%s' "$CLAUDE_PLUGIN_ROOT" | tr '\\' '/'); _pr=$(pin_norm "$_pr")
+  case $_pr in */plugins/cache/*/mind-plugin/*) ;; *) return 1 ;; esac
+  _pt=${_pr##*/plugins/cache/}
+  _pm=${_pt%%/*}
+  case $_pm in project-mind|mind) ;; *) return 1 ;; esac
+  _pv=${_pt#"$_pm"/mind-plugin/}
+  case $_pv in ''|*/*|"$_pt") return 1 ;; esac
+  PIN_RT=$_pr; PIN_CFG=${_pr%/plugins/cache/"$_pt"}; PIN_M=$_pm
+  [ -n "$PIN_CFG" ]
+}
+# pin_eval: 0 and PIN_SHA set when the active copy is pinned.
+pin_eval() {
+  PIN_SHA=
+  _pk="$PIN_CFG/plugins/known_marketplaces.json"; _pj="$PIN_CFG/plugins/installed_plugins.json"
+  [ -f "$_pk" ] && [ -f "$_pj" ] && [ -f "$src/mind-checkin-settings.awk" ] || return 1
+  grep -Eq '"(ref|sha)"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' "$_pk" 2>/dev/null || return 1 # cheap: an unpinned marketplace has none
+  _ref=$(MIND_MODE=pin MIND_PIN_KIND=market MIND_MARKET=$PIN_M awk -f "$src/mind-checkin-settings.awk" "$_pk" 2>/dev/null) || return 1
+  case $_ref in ????????????????????????????????????????) ;; *) return 1 ;; esac
+  case $_ref in *[!0-9a-f]*) return 1 ;; esac
+  _ents=$(MIND_MODE=pin MIND_PIN_KIND=plugin MIND_MARKET=$PIN_M awk -f "$src/mind-checkin-settings.awk" "$_pj" 2>/dev/null) || return 1
+  _tab=$(printf '\t'); _got=
+  while IFS=$_tab read -r _ip _gs; do
+    [ -n "$_ip" ] && [ "$(pin_norm "$_ip")" = "$PIN_RT" ] && { _got=$_gs; break; }
+  done <<PINEOF
+$_ents
+PINEOF
+  [ "$_got" = "$_ref" ] || return 1
+  PIN_SHA=$_ref
+}
+# pin_blobs_ok SHA MKTDIR: each of the five files here has the blob id git names for SHA (local, no network). Sets PIN_BAD to the first that does not.
+pin_blobs_ok() {
+  PIN_BAD=
+  for _f in $FILES; do
+    _h=$(git hash-object --no-filters -- "$src/$_f" 2>/dev/null) || _h=
+    _w=$(git -C "$2" rev-parse --verify -q "$1:plugins/mind-plugin/scripts/$_f" 2>/dev/null) || _w=
+    [ -n "$_h" ] && [ "$_h" = "$_w" ] || { PIN_BAD=$_f; return 1; }
+  done
+  return 0
+}
+# pin_decide: PIN_MODE is '' (no pin recorded: the old newer-only rule), put (this shim's copy is the pin: copy when bin differs) or no (a pin is
+# recorded and this is not its copy: never copy). PIN_NEW=1 when .pin must be (re)written. Run again under the lock.
+pin_decide() {
+  PIN_MODE=; PIN_NEW=
+  if [ -f "$bin/.pin" ]; then
+    _rm=; _rs=; _rc=
+    read -r _rm _rs _rc < "$bin/.pin" || :
+    PIN_MODE=no
+    [ -n "$PIN_SHA" ] && [ "$PIN_M" = "$_rm" ] && [ "$PIN_CFG" = "$_rc" ] || return 0
+    if [ "$PIN_SHA" = "$_rs" ]; then
+      PIN_MODE=put
+    else
+      _hg=${have%% *}; _wg=${want%% *}
+      case $_hg in ''|*[!0-9]*) return 0 ;; esac
+      case $_wg in ''|*[!0-9]*) return 0 ;; esac
+      # An older copy at another commit never moves the pin. An equal one does only with the same files (a pin moved over a commit that
+      # did not touch them); like any move it is recorded only after pin_blobs_ok.
+      [ "$_wg" -gt "$_hg" ] || [ "$have" = "$want" ] || return 0
+      PIN_MODE=put; PIN_NEW=1
+    fi
+  elif [ -n "$PIN_SHA" ]; then
+    PIN_MODE=put; PIN_NEW=1
+  fi
+  return 0
+}
+# pin_checked: 0 when this copy's last evaluation changed nothing and nothing it looked at has changed since. The stamp is one per plugin root (another
+# copy's evaluation says nothing about this one), holds gens and .pin as they were, and must be newer than both JSON files. .pin's own mtime is not used.
+pin_checked() {
+  [ -f "$PIN_STAMP" ] || return 1
+  _ck=; read -r _ck < "$PIN_STAMP" || :
+  [ "$_ck" = "$PIN_KEY" ] || return 1
+  for _jf in "$PIN_CFG/plugins/known_marketplaces.json" "$PIN_CFG/plugins/installed_plugins.json"; do
+    [ ! -f "$_jf" ] || [ "$PIN_STAMP" -nt "$_jf" ] || return 1
+  done
+  return 0
+}
+PIN_SHA=; PIN_MODE=; PIN_NEW=; PIN_STAMP=; PIN_TMP=
+if pin_parse; then
+  _pe=
+  [ "$have" = "$want" ] || _pe=1
+  [ -f "$bin/.pin" ] || _pe=1
+  [ "$mode" != session-start ] || _pe=1 # one evaluation per session, so a hand-edited bin file under an unchanged gen is put back
+  for _f in mind-checkin mind-checkin-settings.awk mind-relay mind-launcher mind-checkin-hook.sh; do [ -f "$bin/$_f" ] || _pe=1; done
+  if [ -f "$bin/.pin" ]; then
+    _pl=; read -r _pl < "$bin/.pin" || :
+    PIN_KEY="$have|$want|$_pl"
+    _rk=$(printf '%s' "$PIN_RT" | cksum); PIN_STAMP="$bin/.pin-checked.${_rk%% *}"
+    pin_checked || _pe=1
+    # Created before the evaluation, so a JSON file written while it runs stays newer than the stamp.
+    if [ -n "$_pe" ]; then
+      PIN_TMP="$PIN_STAMP.tmp.$$"; printf '%s\n' "$PIN_KEY" > "$PIN_TMP" || { rm -f "$PIN_TMP"; PIN_TMP=; }
+    fi
+  fi
+  [ -z "$_pe" ] || pin_eval || PIN_SHA=
+fi
+if [ -f "$bin/.pin" ] || [ -n "$PIN_SHA" ]; then pin_decide; fi
+
 # need_copy: 0 when this plugin should install its files now.
 need_copy() {
+  [ "$PIN_MODE" != no ] || return 1
   [ -f "$bin/mind-checkin" ] && [ -f "$bin/mind-checkin-settings.awk" ] && [ -f "$bin/mind-relay" ] && [ -f "$bin/mind-launcher" ] && [ -f "$bin/mind-checkin-hook.sh" ] || return 0
+  if [ "$PIN_MODE" = put ]; then
+    [ "$have" = "$want" ] || return 0
+    for _f in $FILES; do cmp -s "$src/$_f" "$bin/$_f" || return 0; done
+    return 1
+  fi
   [ "$have" = "$want" ] && return 1
   _hg=${have%% *}; _wg=${want%% *}
   case $_hg in ''|*[!0-9]*) return 0 ;; esac # connect-line, or an unreadable record
@@ -558,7 +671,13 @@ need_copy() {
   [ "$_wg" -gt "$_hg" ] # newer only; the same gen with other sums is a conflict, left alone
 }
 
-if need_copy; then
+_work=
+if need_copy || [ -n "$PIN_NEW" ]; then _work=1; fi
+if [ -n "$PIN_TMP" ]; then
+  # Only an evaluation that changes nothing is stamped; one that copies or moves .pin is looked at again at the next call.
+  if [ -n "$_work" ]; then rm -f "$PIN_TMP"; else mv -f "$PIN_TMP" "$PIN_STAMP" || rm -f "$PIN_TMP"; fi
+fi
+if [ -n "$_work" ]; then
   copied=
   now=$(date +%s)
   fail=0
@@ -581,7 +700,28 @@ if need_copy; then
     if [ -n "$lock" ]; then
       # Another shim may have finished while this one looked: look again under the lock.
       have=; [ -f "$bin/.plugin-gen" ] && read -r have < "$bin/.plugin-gen"
-      if need_copy; then
+      pin_decide
+      pin_ok=1
+      if [ "$PIN_MODE" = put ]; then
+        # A moved pin is recorded only after its files check out; the first record is made either way (the pin is a fact about the install).
+        # A mismatch is looked at again after a minute (ten git calls a tool call would be too many).
+        if [ -f "$bin/.pin-mismatch" ] && [ -n "$(find "$bin/.pin-mismatch" -mmin -1 2>/dev/null)" ]; then pin_ok=
+        elif pin_blobs_ok "$PIN_SHA" "$PIN_CFG/plugins/marketplaces/$PIN_M"; then rm -f "$bin/.pin-mismatch"
+        else
+          pin_ok=
+          # One log line per mismatch, not one per retry: in the log the launcher and self-update write.
+          _om=; [ ! -f "$bin/.pin-mismatch" ] || read -r _ _om < "$bin/.pin-mismatch" || :
+          if [ "$_om" != "$PIN_BAD $PIN_SHA" ]; then
+            _ld=${MIND_LAUNCHER_CACHE:-$HOME/.cache/mind}
+            mkdir -p "$_ld" && printf '%s mind-plugin-hook: pinned to %.12s; %s is not that commit'"'"'s file, nothing copied\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$PIN_SHA" "$PIN_BAD" >> "$_ld/launcher.log"
+          fi
+          printf '%s %s %s\n' "$now" "$PIN_BAD" "$PIN_SHA" > "$bin/.pin-mismatch"
+        fi
+        if [ -n "$PIN_NEW" ] && { [ -n "$pin_ok" ] || [ ! -f "$bin/.pin" ]; }; then
+          printf '%s %s %s\n' "$PIN_M" "$PIN_SHA" "$PIN_CFG" > "$bin/.pin.tmp.$$" && mv -f "$bin/.pin.tmp.$$" "$bin/.pin" || rm -f "$bin/.pin.tmp.$$"
+        fi
+      fi
+      if [ -n "$pin_ok" ] && need_copy; then
         find "$bin" -maxdepth 1 -name '*.tmp.*' -mmin +1 -exec rm -f {} + 2>/dev/null # what a killed copy left
         ok=1
         for f in $FILES; do
@@ -590,6 +730,7 @@ if need_copy; then
         done
         if [ -n "$ok" ] && printf '%s\n' "$want" > "$bin/.plugin-gen.tmp.$$" && mv -f "$bin/.plugin-gen.tmp.$$" "$bin/.plugin-gen"; then
           copied=1; rm -f "$bin/.plugin-fail"
+          [ "$PIN_MODE" != put ] || rm -f "$bin"/*.prev # the pinned files are back: no older copy to roll back to
         else
           rm -f "$bin/.plugin-gen.tmp.$$"; printf '%s\n' "$now" > "$bin/.plugin-fail"
         fi

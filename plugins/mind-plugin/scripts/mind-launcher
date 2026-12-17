@@ -72,17 +72,24 @@ TAB=$(printf '\t')
 NL='
 '
 # LU1: this launcher's own version, sent in every poll as `v`. The Mind keeps `LAUNCHER_MIN_V` (shared/src/fixLaunch.ts) and sends no line to a Mac below it.
-# Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4; v9 = `update`, LU12; v10 = `investigate`, IV8; v11 = `fixtodo`, FA7; v12 = FA13/FA16 todo guide, per-attempt lock and sweep; v14 = fix sessions may fix Mind job PRs; v15 = RC1 job-result coalescing in mind-relay, a relay-only change that needs a bump so Macs at 14 get the `U` line); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
-LAUNCHER_V=15
+# Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4; v9 = `update`, LU12; v10 = `investigate`, IV8; v11 = `fixtodo`, FA7; v16 = PN4: `pinned` replaces `update` in `can` while bin/.pin exists; v12 = FA13/FA16 todo guide, per-attempt lock and sweep; v14 = fix sessions may fix Mind job PRs; v15 = RC1 job-result coalescing in mind-relay, a relay-only change that needs a bump so Macs at 14 get the `U` line; v17 = a pinned launcher started before .plugin-gen existed restarts when it appears); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
+LAUNCHER_V=17
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
 # compares at its two quiet points and exits 0 on a change; launchd's KeepAlive starts the new file. An unreadable file reads as '' = never exits.
 selfsum() { cksum < "$0" 2>/dev/null; }
 SELF0=$(selfsum)
+# PN3f: while bin/.pin exists the installed gen follows the pin both ways (a put-back is a downgrade), so ANY change of bin/.plugin-gen restarts the launcher,
+# not only a change of this file. An empty GEN0 (no .plugin-gen at start) differs from any later gen.
+gen_line() { _gl=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _gl < "$dir/bin/.plugin-gen" || :; printf '%s' "$_gl"; }
+GEN0=$(gen_line)
 restart_if_changed() {
   _now=$(selfsum)
-  [ -n "$SELF0" ] && [ -n "$_now" ] && [ "$_now" != "$SELF0" ] || return 0
+  if [ -f "$dir/bin/.pin" ] && [ "$(gen_line)" != "$GEN0" ]; then :
+  else
+    [ -n "$SELF0" ] && [ -n "$_now" ] && [ "$_now" != "$SELF0" ] || return 0
+  fi
   wait # SJ8: a focus line still running in the background (10 s at most) answers before this launcher goes
   log "launcher file changed; restarting"
   : > "$cache/launcher.planned" # LU14: a planned exit never counts toward a crash loop
@@ -371,6 +378,7 @@ update_retry_due() {
 # handle_update V SHA: a `U` line. Never a take, never bad-launch: a line that fails a check is logged and dropped.
 handle_update() {
   if [ -n "${MIND_LAUNCHER_NO_UPDATE:-}" ]; then log "update line ignored (MIND_LAUNCHER_NO_UPDATE)"; return 0; fi
+  if [ -f "$dir/bin/.pin" ]; then log "update line ignored (pinned)"; return 0; fi
   if [ "$#" -ne 3 ] || ! n4_ok "$2" || ! sha_ok "$3"; then log "dropped a bad update line"; return 0; fi
   if [ "$2" -le "$LAUNCHER_V" ]; then log "update line for v$2 ignored (this is v$LAUNCHER_V)"; return 0; fi
   update_start "$2" "$3" 0
@@ -388,6 +396,7 @@ crash_check() {
   printf '%s %s\n' "$_cnow" "$_cn" > "$_cf"
   [ "$_cn" -ge 3 ] || return 0
   [ -f "$here/mind-launcher.prev" ] && [ ! -f "$here/.launcher-rolled-back" ] || return 0
+  [ ! -f "$dir/bin/.pin" ] || { log "launcher crash loop, but this computer is pinned: no rollback (PN3d)"; return 0; }
   log "launcher exited within ${CRASH_WINDOW}s of its start $_cn times in a row; rolling back to the previous files"
   if sh "$here/mind-checkin" self-update --rollback </dev/null; then
     [ -e "$here/.launcher-rolled-back" ] || : > "$here/.launcher-rolled-back" # mind-checkin writes it with the release hash it took out
@@ -944,7 +953,9 @@ while :; do
   repos=
   for _r in $(repos_list); do repos="${repos:+$repos,}${q}${_r}${q}"; done
   cans="${q}build${q},${q}build-title${q},${q}todo${q},${q}focus${q},${q}mode${q},${q}result${q},${q}investigate${q},${q}fixtodo${q}"
-  [ -n "${MIND_LAUNCHER_NO_UPDATE:-}" ] || cans="$cans,${q}update${q}" # LU12: the kill switch takes `update` out, so the Mind shows the manual line
+  # PN4: a pinned computer says `pinned`, never `update`, so the Mind sends no U line; one [ -f ] per poll.
+  if [ -f "$dir/bin/.pin" ]; then cans="$cans,${q}pinned${q}"
+  elif [ -z "${MIND_LAUNCHER_NO_UPDATE:-}" ]; then cans="$cans,${q}update${q}"; fi # LU12: the kill switch takes `update` out, so the Mind shows the manual line
   body="{${q}machine${q}:${q}$mid${q},${q}name${q}:${q}$mname${q},${q}repos${q}:[$repos],${q}can${q}:[$cans],${q}v${q}:$LAUNCHER_V}"
   api "$ORIGIN/api/v1/launcher/poll?wait=$WAIT" "$body" $((WAIT + 8))
   if [ "$CODE" != 200 ]; then

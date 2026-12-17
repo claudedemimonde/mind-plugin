@@ -22,6 +22,8 @@
 #   mind-checkin self-update                 PU7: run by the hook, detached, at most once a minute: install a newer plugin copy's scripts, no restart
 #   mind-checkin self-update V SHA256        LU13: run by mind-launcher on the Mind's U line: fetch the plugin marketplace, check the five files against SHA256, install them (keeps .prev copies)
 #   mind-checkin self-update --rollback      LU14: put the .prev copies back
+#                                              PN3/PN4: all three do nothing (the last two exit 1) while bin/.pin exists
+#   mind-checkin pin | pin off               PN2: print the pin recorded in bin/.pin (a pinned Mind plugin keeps bin at exactly that commit); `off` removes it
 #   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
 #   mind-checkin watch time every:60m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
@@ -517,6 +519,91 @@ cmd_hello() {
   esac
 }
 
+# ---------------------------------------------------------------- the pin (PN1-PN5, ALT-18059)
+# bin/.pin = "<marketplace> <sha40> <config dir>", written by the pinned plugin's shim (and by setup / install --launcher), removed only by `pin off`.
+# PINR_M, PINR_SHA, PINR_CFG: what it says; pin_read fails when there is none or it is not well formed (marketplace from the allow-list, 40 hex).
+PINR_M=; PINR_SHA=; PINR_CFG=
+pin_hex40() { case $1 in ????????????????????????????????????????) ;; *) return 1 ;; esac; case $1 in *[!0-9a-f]*) return 1 ;; esac; return 0; }
+pin_read() {
+  PINR_M=; PINR_SHA=; PINR_CFG=
+  [ -f "$dir/bin/.pin" ] || return 1
+  read -r PINR_M PINR_SHA PINR_CFG < "$dir/bin/.pin" || :
+  case $PINR_M in project-mind|mind) ;; *) return 1 ;; esac
+  pin_hex40 "$PINR_SHA" || return 1
+  case $PINR_CFG in /*|[A-Za-z]:*) return 0 ;; esac
+  return 1
+}
+# pin_norm P: a Windows path as Git Bash names it (the same rule as the plugin's shim).
+pin_norm() { case $1 in [A-Za-z]:/*) cygpath -u "$1" 2>/dev/null || printf '%s' "$1" ;; *) printf '%s' "$1" ;; esac; }
+# pin_scan: PN1 for the copy this process runs from (CLAUDE_PLUGIN_ROOT). Returns 1 unless it is the cache copy of an allow-listed marketplace;
+# else sets PINA_M, PINA_CFG, PINA_RT, PINA_REF (the marketplace's 40-hex source.ref/sha, or empty) and PINA_SHA (the entry's gitCommitSha, or empty).
+# The copy is pinned when PINA_REF = PINA_SHA and both are set.
+PINA_M=; PINA_CFG=; PINA_RT=; PINA_REF=; PINA_SHA=
+pin_scan() {
+  PINA_M=; PINA_CFG=; PINA_RT=; PINA_REF=; PINA_SHA=
+  [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] || return 1
+  _pr=$(printf '%s' "$CLAUDE_PLUGIN_ROOT" | tr '\\' '/'); _pr=$(pin_norm "$_pr")
+  case $_pr in */plugins/cache/*/mind-plugin/*) ;; *) return 1 ;; esac
+  _pt=${_pr##*/plugins/cache/}
+  _pm=${_pt%%/*}
+  case $_pm in project-mind|mind) ;; *) return 1 ;; esac
+  _pv=${_pt#"$_pm"/mind-plugin/}
+  case $_pv in ''|*/*|"$_pt") return 1 ;; esac
+  PINA_RT=$_pr; PINA_CFG=${_pr%/plugins/cache/"$_pt"}; PINA_M=$_pm
+  [ -n "$PINA_CFG" ] || return 1
+  [ -f "$PINA_CFG/plugins/known_marketplaces.json" ] && [ -f "$PINA_CFG/plugins/installed_plugins.json" ] || return 0
+  _ref=$(MIND_MODE=pin MIND_PIN_KIND=market MIND_MARKET=$PINA_M awk -f "$here/mind-checkin-settings.awk" "$PINA_CFG/plugins/known_marketplaces.json" 2>/dev/null) || _ref=
+  ! pin_hex40 "$_ref" || PINA_REF=$_ref
+  _ents=$(MIND_MODE=pin MIND_PIN_KIND=plugin MIND_MARKET=$PINA_M awk -f "$here/mind-checkin-settings.awk" "$PINA_CFG/plugins/installed_plugins.json" 2>/dev/null) || _ents=
+  while IFS=$TAB read -r _ip _gs; do
+    [ -n "$_ip" ] && [ "$(pin_norm "$_ip")" = "$PINA_RT" ] || continue
+    ! pin_hex40 "$_gs" || PINA_SHA=$_gs
+    break
+  done <<PINEOF
+$_ents
+PINEOF
+  return 0
+}
+# pin_record: setup and install --launcher write bin/.pin when the active copy is pinned and none is recorded (the shim does it at the first tool call;
+# a launcher started by launchd before any session is already pinned). A pin that is there is the shim's to move. Quiet; never fails.
+pin_record() {
+  [ -d "$dir/bin" ] && [ ! -f "$dir/bin/.pin" ] || return 0
+  pin_scan && [ -n "$PINA_SHA" ] && [ "$PINA_SHA" = "$PINA_REF" ] || return 0
+  su_lock || return 0
+  [ -f "$dir/bin/.pin" ] || wr "$dir/bin/.pin" "$PINA_M $PINA_SHA $PINA_CFG" || :
+  lock_release
+  return 0
+}
+# pin_blob_bad DIR: prints the first of the five files in DIR whose git blob id is not the one the recorded config dir's marketplace checkout names for
+# the pinned commit (local, no network), or nothing when all match. Needs pin_read.
+pin_blob_bad() {
+  for _f in mind-checkin mind-checkin-settings.awk mind-relay mind-launcher mind-checkin-hook.sh; do
+    _h=$(git hash-object --no-filters -- "$1/$_f" 2>/dev/null) || _h=
+    _w=$(git -C "$PINR_CFG/plugins/marketplaces/$PINR_M" rev-parse --verify -q "$PINR_SHA:plugins/mind-plugin/scripts/$_f" 2>/dev/null) || _w=
+    [ -n "$_h" ] && [ "$_h" = "$_w" ] || { printf '%s' "$_f"; return 0; }
+  done
+  return 0
+}
+# mind-checkin pin [off]
+cmd_pin() {
+  case ${1:-} in
+    '') if pin_read; then printf 'pinned: mind-plugin@%s at %s (config %s)\n' "$PINR_M" "$PINR_SHA" "$PINR_CFG"
+        elif [ -f "$dir/bin/.pin" ]; then printf 'bin/.pin exists but is not readable; remove it with: %s/bin/mind-checkin pin off\n' "$dir"
+        else printf 'not pinned\n'; fi ;;
+    off) if [ -f "$dir/bin/.pin" ]; then rm -f "$dir/bin/.pin" && printf 'unpinned: the plugin and the launcher may update the scripts in %s again (a pinned plugin copy puts its commit back at its next tool call until the ref in the repo settings moves)\n' "$dir/bin"; else printf 'not pinned\n'; fi ;;
+    *) die "usage: mind-checkin pin [off]" ;;
+  esac
+}
+# pin_market_ref MKT: the 40-hex source.ref (or sha) Claude Code records for marketplace MKT in either config dir, or nothing.
+pin_market_ref() {
+  for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+    [ -n "$_c" ] && [ -f "$_c/plugins/known_marketplaces.json" ] || continue
+    _r=$(MIND_MODE=pin MIND_PIN_KIND=market MIND_MARKET=$1 awk -f "$here/mind-checkin-settings.awk" "$_c/plugins/known_marketplaces.json" 2>/dev/null) || _r=
+    if pin_hex40 "$_r"; then printf '%s' "$_r"; return 0; fi
+  done
+  return 0
+}
+
 # PU7: mind-checkin self-update: run by the hook, detached, at most once a minute machine-wide (the hook keeps the stamp). If a plugin copy
 # Claude Code lists is newer than the install in bin/ and its five files match the cksum in its .files-gen (the order pm-plugin-sync writes), it runs that
 # copy's own shim in post mode, so the shim's lock, temp-then-move and newer-only rules apply. Never downgrades. Then, once per installed gen, it
@@ -528,7 +615,9 @@ cmd_self_update() {
   _before=$(_gen_of)
   # No numeric gen in bin/.plugin-gen (a connect-line install, a checkout, no record): nothing to compare, so nothing is installed here. An enabled
   # plugin's own shim replaces such an install at its next tool call; a disabled or other-profile copy (listed in installed_plugins.json too) never does.
-  plugin_newest
+  # PN3c: a pin recorded, so no other copy's scripts are installed here (the refresh below still follows a gen the pinned shim changed).
+  NEW_PATH=; NEW_GEN=; NEW_LINE=
+  [ -f "$dir/bin/.pin" ] || plugin_newest
   if [ -n "$_before" ] && [ -n "$NEW_PATH" ] && [ -f "$NEW_PATH/scripts/mind-plugin-hook.sh" ] && [ "$NEW_GEN" -gt "$_before" ]; then
     _sum=$(cd "$NEW_PATH/scripts" 2>/dev/null && cat mind-checkin mind-checkin-hook.sh mind-checkin-settings.awk mind-relay mind-launcher 2>/dev/null | cksum) || _sum=
     if [ -n "$_sum" ] && [ "${NEW_LINE#* }" = "$_sum" ]; then
@@ -632,7 +721,15 @@ su_back() {
 
 # su_rollback also writes bin/.launcher-rolled-back = the release hash it took out, so self-update never installs that release again (the Mind
 # re-sends the same U every 6 hours while this Mac is below the latest); the next release (another hash) installs and clears it.
+# pin_refuse WHAT: PN3d/PN4: exit 1, with a log line, while bin/.pin exists.
+pin_refuse() {
+  [ -f "$dir/bin/.pin" ] || return 0
+  _ps=; read -r _ _ps _ < "$dir/bin/.pin" || :
+  su_log "pinned to $(printf '%s' "$_ps" | cut -c1-12); $1"
+  exit 1
+}
 su_rollback() {
+  pin_refuse "no rollback; the files change only when the pin moves"
   init_tmp
   su_lock || { su_log "the hook holds its lock; not rolling back now"; exit 3; }
   _out=$(su_release "$dir/bin")
@@ -648,6 +745,7 @@ su_release_install() {
   case $_v in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;; *) printf 'mind-checkin: self-update needs a version 1-9999\n' >&2; exit 2 ;; esac
   case $_sha in ????????????????????????????????????????????????????????????????) ;; *) printf 'mind-checkin: self-update needs a 64-character hash\n' >&2; exit 2 ;; esac
   case $_sha in *[!0-9a-f]*) printf 'mind-checkin: self-update needs a lower-case hex hash\n' >&2; exit 2 ;; esac
+  pin_refuse "updates come only from moving the pin" # PN4: before any fetch, no retry
   _rb=; [ ! -f "$dir/bin/.launcher-rolled-back" ] || read -r _rb _ < "$dir/bin/.launcher-rolled-back" || :
   if [ "$_rb" = "$_sha" ]; then su_log "release v$_v was rolled back on this Mac; waiting for a newer one"; exit 1; fi
   init_tmp
@@ -1380,7 +1478,8 @@ machine_checks_early() {
   # 4: the installed scripts are at least as new as the newest plugin's (PU7: a gen compare; an older sibling copy never fails it).
   plugin_newest
   _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have _ < "$dir/bin/.plugin-gen" || :
-  if [ -z "$NEW_LINE" ]; then chk 4 -- install-gen "no plugin is installed, so there is no newer copy to compare"
+  if [ -f "$dir/bin/.pin" ]; then chk 4 -- install-gen "this computer is pinned: the scripts in $dir/bin follow the pin, not the newest plugin (check 14 compares them with it)"
+  elif [ -z "$NEW_LINE" ]; then chk 4 -- install-gen "no plugin is installed, so there is no newer copy to compare"
   elif case $_have in ''|*[!0-9]*) false ;; *) [ "$_have" -ge "$NEW_GEN" ] ;; esac; then chk 4 ok install-gen "the scripts in $dir/bin are as new as the newest plugin's (gen $NEW_GEN)"
   else chk 4 '!!' install-gen "the scripts in $dir/bin are older than the newest plugin's (installed: ${_have:-none}; plugin: $NEW_LINE)" "$(update_fix "This updates itself at the next tool call of any session")"; fi
   # 5: no MCP server at the Mind's url outside the plugin (Claude Code keeps it and hides the plugin's, so tool names stay the old ones).
@@ -1527,6 +1626,7 @@ update_fix() {
   _nu=0; for _k in $PLUGIN_ACTIVE; do _nu=$((_nu + 1)); done
   if [ "$_nu" -gt 1 ]; then printf '%s' "$BOTH_FIX"
   elif [ -z "$MKT" ] && [ "$_nu" = 0 ] && [ -z "$PLUGIN_OFF" ]; then printf '%s. If that does not help, install the plugin:%s%s' "$1" "$US" "$INSTALL_FIX"
+  elif [ -f "$dir/bin/.pin" ] || { [ -n "$MKT" ] && [ -n "$(pin_market_ref "$MKT")" ]; }; then printf '%s. This computer is pinned: move the pin in the repo settings (the marketplace ref), not with claude plugin update' "$1"
   elif [ -z "$MKT" ]; then printf '%s. To hurry it, run claude plugin list and update the marketplace your mind-plugin comes from' "$1"
   else printf '%s. To hurry it, run:%sclaude plugin marketplace update %s%sclaude plugin update mind-plugin@%s' "$1" "$US" "$MKT" "$US" "$MKT"; fi
 }
@@ -1553,6 +1653,7 @@ plugin_current_check() {
   if [ "$_mg" -le 0 ]; then chk 12 -- plugin-current "Mind plugin current: the Mind has not told this computer its version"; return 0; fi
   if [ "$_have" -ge "$_mg" ]; then chk 12 ok plugin-current "The Mind scripts here match the Mind's"; return 0; fi
   if [ $(( $(now) - _mg )) -le 86400 ]; then chk 12 ok plugin-current "The Mind's scripts changed less than a day ago, so there is no need to update yet"; return 0; fi
+  if pin_read; then chk 12 ok plugin-current "pinned to $(printf '%s' "$PINR_SHA" | cut -c1-12); the Mind's scripts are newer (gen $_mg): move the pin in the repo's settings to update"; return 0; fi
   if [ "${1:-}" = brief ]; then
     _sk=; ! sock_key || _sk=$HK
     [ -n "$_sk" ] || _sk=$(session_id)
@@ -1563,6 +1664,55 @@ plugin_current_check() {
   fi
   plugin_scan
   chk 12 '!!' plugin-current "The Mind scripts on this computer are older than the Mind's" "$(update_fix "This updates itself at the next tool call of any session")"
+}
+
+# PN5 check 14, only when bin/.pin exists: the five scripts in bin are the pinned commit's, blob by blob (the same check as the shim's put-back).
+# `!!` when they drifted, when the pinned copy is gone, or when the marketplace's ref is a commit Claude Code has not installed; `--` for each other
+# mind-plugin copy and other profile (they run the pinned scripts too). Names, paths and SHAs stay in these lines: only ok / !! / -- reach the setup bits, and 14 is not one of them.
+pin_check() {
+  [ -f "$dir/bin/.pin" ] || return 0
+  if ! pin_read; then chk 14 '!!' pin "bin/.pin is not readable" "remove it with $dir/bin/mind-checkin pin off, then start a session in the pinned repo"; return 0; fi
+  _s12=$(printf '%s' "$PINR_SHA" | cut -c1-12)
+  _pj="$PINR_CFG/plugins/installed_plugins.json"
+  _ents=; [ ! -f "$_pj" ] || _ents=$(MIND_MODE=pin MIND_PIN_KIND=plugin MIND_MARKET=$PINR_M awk -f "$here/mind-checkin-settings.awk" "$_pj" 2>/dev/null) || _ents=
+  _gone=1; _refin=; _pinned=
+  _ref=; [ ! -f "$PINR_CFG/plugins/known_marketplaces.json" ] || _ref=$(MIND_MODE=pin MIND_PIN_KIND=market MIND_MARKET=$PINR_M awk -f "$here/mind-checkin-settings.awk" "$PINR_CFG/plugins/known_marketplaces.json" 2>/dev/null) || _ref=
+  pin_hex40 "$_ref" || _ref=
+  while IFS=$TAB read -r _ip _gs; do
+    [ -n "$_ip" ] || continue
+    [ "$_gs" != "$PINR_SHA" ] || [ ! -d "$(pin_norm "$_ip")" ] || _gone=
+    [ "$_gs" != "$PINR_SHA" ] || _pinned="$_pinned
+$_ip"
+    [ -z "$_ref" ] || [ "$_gs" != "$_ref" ] || _refin=1
+  done <<PINEOF
+$_ents
+PINEOF
+  if [ -n "$_gone" ]; then chk 14 '!!' pin "the pinned copy ($_s12) is no longer installed" "reinstall it (claude plugin install mind-plugin@$PINR_M --scope user), or stop pinning: $dir/bin/mind-checkin pin off"
+  elif [ -n "$_ref" ] && [ -z "$_refin" ]; then chk 14 '!!' pin "the pin is $(printf '%s' "$_ref" | cut -c1-12) but Claude Code installed $_s12" "run claude plugin update mind-plugin@$PINR_M"
+  else
+    _bad=$(pin_blob_bad "$dir/bin")
+    if [ -n "$_bad" ]; then chk 14 '!!' pin "bin drifted from the pin ($_s12): $_bad is not the pinned commit's file" "start a session in the pinned repo; its first tool call puts the pinned files back"
+    else chk 14 ok pin "the scripts in $dir/bin are the pinned commit's ($_s12)"; fi
+  fi
+  # Every other mind-plugin copy in the pinned profile (any marketplace) runs the pinned scripts too.
+  if [ -f "$_pj" ]; then
+    MIND_MODE=plugins awk -f "$here/mind-checkin-settings.awk" "$_pj" 2>/dev/null | sort -u > "$TMP/pcopies"
+    while IFS=$TAB read -r _k _ip; do
+      [ "$_k" = mind-plugin ] && [ -n "$_ip" ] || continue
+      case "
+$_pinned
+" in *"
+$_ip
+"*) continue ;; esac
+      chk 14 -- pin "another mind-plugin copy is installed here; it runs the pinned scripts too"
+    done < "$TMP/pcopies"
+  fi
+  for _c in "${CLAUDE_CONFIG_DIR:-}" "$HOME/.claude"; do
+    [ -n "$_c" ] && [ "$_c" != "$PINR_CFG" ] && [ -f "$_c/plugins/installed_plugins.json" ] || continue
+    MIND_MODE=plugins awk -f "$here/mind-checkin-settings.awk" "$_c/plugins/installed_plugins.json" 2>/dev/null | grep -q "^mind-plugin$TAB" || continue
+    chk 14 -- pin "another profile has the Mind plugin; it runs the pinned scripts too"
+  done
+  return 0
 }
 
 # PP19: `doctor` runs the checks and says ok / !! (with the fix) / -- for each. It makes no Claude Code child process and no network call
@@ -1583,6 +1733,7 @@ cmd_doctor() {
   machine_check_path
   machine_check_mind_url
   plugin_current_check ${brief:+brief}
+  pin_check
   if hello_on; then chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 13 ok hello "off: sessions send the folder name only (turn on: $dir/bin/mind-checkin hello on)"; fi
   # the report
   if [ -n "$brief" ]; then awk -F"$TAB" '$2 == "!!"' "$TMP/checks" > "$TMP/shown"; else cp "$TMP/checks" "$TMP/shown"; fi
@@ -1802,6 +1953,7 @@ edit_settings() {
 install_files() {
   mkdir -p "$dir/bin" "$dir/sessions" "$dir/stamps" || die "cannot write to $dir"
   if [ "$here" != "$(cd "$dir/bin" && pwd)" ]; then
+    [ ! -f "$dir/bin/.pin" ] || die "this computer is pinned to the Mind plugin; run $dir/bin/mind-checkin pin off first"
     for f in mind-checkin "$MARKER" mind-checkin-settings.awk mind-relay $([ ! -f "$here/mind-launcher" ] || echo mind-launcher); do
       cp "$here/$f" "$dir/bin/$f.tmp.$$" && mv -f "$dir/bin/$f.tmp.$$" "$dir/bin/$f" || die "cannot copy $f"
     done
@@ -1823,7 +1975,7 @@ cmd_install() {
   done
   install_files
   [ -z "$no_auto" ] || [ -n "$want_launcher" ] || die "--no-auto-update goes with --launcher"
-  if [ -n "$want_launcher" ]; then install_launcher "$lurl" "$no_auto"; return 0; fi
+  if [ -n "$want_launcher" ]; then pin_record; install_launcher "$lurl" "$no_auto"; return 0; fi
   edit_settings install
   # A re-run forgives a version the relay paused for not answering two wakes.
   rm -f "$dir"/relays/*.misses 2>/dev/null
@@ -2446,6 +2598,7 @@ cmd_setup() {
   fi
   [ -x "$dir/bin/mind-checkin" ] || install_files
   [ -f "$dir/bin/.plugin-gen" ] || wr "$dir/bin/.plugin-gen" connect-line
+  pin_record
   _gen=; read -r _gen _ < "$dir/bin/.plugin-gen" 2>/dev/null || :
   if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] || { [ -n "$_gen" ] && [ "$_gen" != connect-line ]; } || plugin_installed || plugin_recorded; then SETUP_PLUGIN=1; fi
   if [ -n "$_want_l" ]; then
@@ -2963,6 +3116,7 @@ case $cmd in
   hello-send) cmd_hello_send "$@"; exit 0 ;;
   self-update) if [ $# -eq 0 ]; then cmd_self_update; exit 0; fi; cmd_self_update_args "$@" ;;
   hello) cmd_hello "$@" ;;
+  pin) cmd_pin "$@"; exit 0 ;;
   token) cmd_token "$@"; exit $? ;;
   login) cmd_login "$@" ;;
   logout) cmd_logout "$@" ;;
@@ -2978,5 +3132,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|list|remove|test | login | link | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac
