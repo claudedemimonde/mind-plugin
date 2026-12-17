@@ -487,6 +487,7 @@ cmd_hello_send() {
   # origin that lists it). Worked out before the loop: origin_for_server sets _o.
   _pown=; if origin_for_server "$PLUGIN_SERVER" 2>/dev/null; then _pown=$ORIGIN; fi
   while IFS=$TAB read -r _o _r; do
+    case $_r in *[!A-Za-z0-9._/-]*|'') continue ;; esac
     repo="\"$_r\""
     access_token "$_o" || continue
     _ids=
@@ -1912,7 +1913,7 @@ cmd_doctor() {
   plugin_current_check ${brief:+brief}
   pin_check
   case $(hello_mode) in
-    none) chk 13 ok "session hello" none ;;
+    none) chk 13 ok hello "none: no session hello is sent" ;;
     on) chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo" ;;
     off) chk 13 ok hello "off: sessions send the folder name only (turn on: $dir/bin/mind-checkin hello on)" ;;
   esac
