@@ -171,7 +171,7 @@ function market_ref(entry,   src, ref) {
 }
 
 function repo_market(root,   plugins, markets, i, key, enabled, entry, m, update, ref) {
-  if (!field(field(root, "env"), "MIND_URL")) return ""
+  if (!field(field(root, "env"), "MIND_URL") && !field(field(root, "env"), "MIND_REPO_URL")) return ""
   plugins = field(root, "enabledPlugins")
   markets = field(root, "extraKnownMarketplaces")
   for (i = 1; i <= N[plugins]; i++) {

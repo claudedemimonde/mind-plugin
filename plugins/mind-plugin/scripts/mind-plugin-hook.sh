@@ -797,25 +797,86 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=
   # text comes only from MIND_URL after a plain-origin check (scheme, host, optional port, nothing else), so a repo cannot put words in front of the model;
   # the commands use the absolute $dir (never the plugin root, so no connect-line .plugin-gen is written, BT26).
   # It is offered when check 1 failed, or when this computer holds no sign-in for MIND_URL's own origin (it may be signed in to another Mind).
-  offer=; badurl=; nodir=; host=
-  if [ -n "${MIND_URL:-}" ]; then
-    _mu=$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')
-    case $_mu in
-      *[!a-z0-9.:/-]*) badurl=1 ;;
-      http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*|https://?*) host=${_mu#*://} ;;
-      *) badurl=1 ;;
+  # RA1/RA2: R is the repo's address (MIND_REPO_URL, else a committed MIND_URL); S is what this computer is signed in to (a sign-in marked dead by RA3 does not count; a
+  # launcher-only one counts and is shown as such; localhost origins are ignored unless R or the session's MIND_URL is that origin). Every host passes the plain-origin check before it goes into a text.
+  # R in S: nothing new. S empty: the offer above. Otherwise no setup offer, only what this repo names, what this computer holds and how to pick (ra2).
+  offer=; badurl=; nodir=; host=; ra2=; badvar=MIND_URL
+  _plain() { # URL: _po = the lower-case plain origin (scheme, host, optional port, nothing else), or empty
+    _po=; _pm=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    case $_pm in
+      *[!a-z0-9.:/-]*) return 0 ;;
+      http://localhost|http://localhost:*|http://127.0.0.1|http://127.0.0.1:*|https://?*) ;;
+      *) return 0 ;;
     esac
-    if [ -z "$badurl" ]; then printf '%s' "$host" | grep -Eq '^[a-z0-9.-]+(:[0-9]{1,5})?$' || { badurl=1; host=; }; fi
-    _need=
-    if printf '%s\n' "$report" | grep -Eq '^!! +1 '; then _need=1
-    elif [ -n "$host" ] && [ ! -s "$dir/origins/$(printf '%s' "$_mu" | tr -c 'A-Za-z0-9.-' '_')/refresh" ]; then _need=1; fi
-    if [ -z "$_need" ]; then badurl=; host=
-    elif [ -n "$host" ]; then
-      offer=1
-      case $dir in /*) case $dir in *[!A-Za-z0-9._/@+-]*) offer=; nodir=1 ;; esac ;; *) offer=; nodir=1 ;; esac
+    ! printf '%s' "${_pm#*://}" | grep -Eq '^[a-z0-9.-]+(:[0-9]{1,5})?$' || _po=$_pm
+    return 0
+  }
+  _rv=${MIND_REPO_URL:-}; [ -n "$_rv" ] || _rv=${MIND_URL:-}
+  if [ -n "$_rv" ]; then
+    [ -z "${MIND_REPO_URL:-}" ] || badvar=MIND_REPO_URL
+    _c1=; ! printf '%s\n' "$report" | grep -Eq '^!! +1 ' || _c1=1
+    _plain "$_rv"; _ro=$_po
+    _mo=; if [ -n "${MIND_URL:-}" ]; then _plain "$MIND_URL"; _mo=$_po; fi
+    _sl=; _sn=0; _inS=
+    for _od in "$dir"/origins/*/; do
+      [ -f "${_od}origin" ] || continue
+      _plain "$(head -n 1 "${_od}origin" 2>/dev/null)"; _so=$_po
+      [ -n "$_so" ] || continue
+      _kd=
+      if [ -s "${_od}refresh" ] && [ ! -e "${_od}dead" ]; then _kd=relay
+      elif [ -s "${_od}launcher/refresh" ] && [ ! -e "${_od}launcher/dead" ] && { [ -s "${_od}refresh" ] || [ ! -e "${_od}dead" ]; }; then _kd=launcher; fi
+      [ -n "$_kd" ] || continue
+      case $_so in http://localhost*|http://127.0.0.1*) [ "$_so" = "$_ro" ] || [ "$_so" = "$_mo" ] || continue ;; esac
+      case " $_sl " in *" $_so "*) continue ;; esac
+      _sl="$_sl $_so"; _sn=$((_sn + 1))
+      eval "_k_$_sn=\$_kd; _o_$_sn=\$_so"
+      [ "$_so" != "$_ro" ] || _inS=1
+    done
+    # RA6: the worktree hint is worked out before the R-in-S early return, so a worktree that starts on R while the person chose another signed-in Mind says so.
+    _lead=; hint=; _nlr='
+'
+    _bn="$(printf '%s' "$bin" | tr -d '"\\')/mind-checkin"
+    if [ -n "$_ro" ] && [ "$_sn" -gt 0 ]; then
+      # RA6: this repo has a recorded choice, this checkout's local settings do not carry it and the session uses another Mind.
+      _pd=${CLAUDE_PROJECT_DIR:-.}
+      _gt=; _gt=$(git -C "$_pd" rev-parse --show-toplevel 2>/dev/null) || _gt=
+      if [ -n "$_gt" ]; then
+        _gs=$(git -C "$_gt" remote get-url origin 2>/dev/null | sed -n -E 's#^.*[:/]([^/:]+/[^/]+)$#\1#p' | sed 's#\.git$##' | tr 'A-Z' 'a-z')
+        case $_gs in
+          */*/*|*[!a-z0-9._/-]*|.*|*/.*|*/|/*|'') ;;
+          */*)
+            _gk=$(printf '%s' "$_gs" | sed 's#/#__#')
+            _gh=$(git -C "$_gt" remote get-url origin 2>/dev/null | sed -E -e 's#^[A-Za-z][A-Za-z0-9+.-]*://##' -e 's#^[^@/]*@##' -e 's#[:/].*$##' | tr 'A-Z' 'a-z')
+            _gf=
+            case $_gh in ''|*[!a-z0-9.-]*|.*) ;; *) _gf="$dir/use/${_gh}__$_gk"; if [ ! -s "$_gf" ] && [ "$_gh" = github.com ]; then _gf="$dir/use/$_gk"; fi ;; esac
+            if [ -n "$_gf" ] && [ -s "$_gf" ] && ! grep -q '"MIND_URL"' "$_gt/.claude/settings.local.json" 2>/dev/null; then
+              _plain "$(head -n 1 "$_gf" 2>/dev/null)"; _co=$_po
+              _i=1
+              while [ -n "$_co" ] && [ "$_i" -le "$_sn" ]; do
+                eval "_oo=\$_o_$_i"
+                if [ "$_oo" = "$_co" ] && [ "$_co" != "$_mo" ]; then _lead="You chose ${_co#*://} for this repo. To use it in this worktree, run $_bn use and restart.${_nlr}"; fi
+                _i=$((_i + 1))
+              done
+            fi ;;
+        esac
+      fi
+      case $dir in /*) case $dir in *[!A-Za-z0-9._/@+-]*) _lead= ;; esac ;; *) _lead= ;; esac
+    fi
+    if [ -z "$_ro" ]; then
+      # Not a plain origin: the invalid-address text, when a fault is already named or this computer holds a Mind (with no sign-in and no fault named, a quiet start stays quiet).
+      if [ -n "$_c1" ] || [ "$_sn" -gt 0 ]; then badurl=1; fi
+    else
+      host=${_ro#*://}
+      if [ -n "$_inS" ]; then if [ -n "$_c1" ]; then offer=1; elif [ -n "$_lead" ]; then hint=1; fi
+      elif [ "$_sn" -eq 0 ]; then offer=1
+      else ra2=1; fi
+    fi
+    if [ -n "$offer" ] || [ -n "$ra2" ]; then
+      case $dir in /*) case $dir in *[!A-Za-z0-9._/@+-]*) nodir=1 ;; esac ;; *) nodir=1 ;; esac
+      [ -z "$offer" ] || [ -z "$nodir" ] || offer=
     fi
   fi
-  if [ -n "$offer" ] || [ -n "$badurl" ] || [ -n "$nodir" ]; then
+  if [ -n "$offer" ] || [ -n "$badurl" ] || [ -n "$nodir" ] || [ -n "$ra2" ] || [ -n "$hint" ]; then
     others=$(printf '%s\n' "$report" | grep -Ev '^!! +1 ' || :)
     oesc=$(printf '%s' "$others" | _jesc)
     if [ -n "$offer" ]; then
@@ -828,20 +889,59 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=
         launch=" --launcher"
         ctx="$ctx$_nl$_nl This is a Mac. After a yes to the first question, and BEFORE you start anything, ask a second question, naming the host: Also turn on the launcher? It lets the Mind at $host start Claude Code sessions on this Mac. Only a yes turns it on."
       fi
-      ctx="$ctx$_nl$_nl After a yes, run \`$_d/bin/mind-checkin setup --start\`"
+      # RA1: the address came from MIND_REPO_URL (or differs from the session's MIND_URL): setup must be told it, or it signs in to MIND_URL's Mind (or none).
+      _u=; [ -z "${MIND_REPO_URL:-}" ] || [ "$_ro" = "$_mo" ] || _u=" --url $_ro"
+      ctx="$ctx$_nl$_nl After a yes, run \`$_d/bin/mind-checkin setup --start$_u\`"
       [ -z "$launch" ] || ctx="$ctx (add \`--launcher\` when the person chose the launcher)"
-      ctx="$ctx. It prints a link and a user code. Show the person both, and show the line: Allow only a code you started yourself. Only the person may press Allow; never approve a code yourself."
-      ctx="$ctx$_nl$_nl Then run \`$_d/bin/mind-checkin setup --wait\` in the background with a timeout of 600000 ms."
-      [ -z "$launch" ] || ctx="$ctx If it exits with 4 (its output says second sign-in needed), run \`$_d/bin/mind-checkin setup --start --launcher\`, show the new link and user code the same way, then run \`$_d/bin/mind-checkin setup --wait\` in the background with a timeout of 600000 ms again."
+      ctx="$ctx. It prints a link and a user code. BEFORE the code, tell the person: Only people on $host's team can sign in. If you are not, the sign-in ends at Access denied; ask that Mind's admin first. Then show the person the link and the code, and show the line: Allow only a code you started yourself. Only the person may press Allow; never approve a code yourself."
+      ctx="$ctx$_nl$_nl Then run \`$_d/bin/mind-checkin setup --wait$_u\` in the background with a timeout of 600000 ms."
+      [ -z "$launch" ] || ctx="$ctx If it exits with 4 (its output says second sign-in needed), run \`$_d/bin/mind-checkin setup --start --launcher$_u\`, show the new link and user code the same way, then run \`$_d/bin/mind-checkin setup --wait$_u\` in the background with a timeout of 600000 ms again."
       ctx="$ctx$_nl$_nl When it ends, pass its checklist on to the person, with its Next line if it has one. Use only these absolute paths: do not run login, install, the connect line or the bare name mind-checkin."
+    elif [ -n "$hint" ]; then
+      # RA6 alone: the repo's Mind is signed in, but this worktree lacks the person's recorded choice of another one.
+      _txt=${_lead%"$_nlr"}
+      sysmsg=$(printf '%s' "$_txt" | _jesc)
+      ctx=$(printf '%s' "$_txt${_nlr}${_nlr}Tell the person this, briefly, once." | _jesc)
+    elif [ -n "$ra2" ]; then
+      # RA2/RA6: no setup offer. What the repo names, what this computer is signed in to, which Mind this session uses, how to pick.
+      _shl=; _i=1
+      while [ "$_i" -le "$_sn" ]; do
+        eval "_ko=\$_k_$_i; _oo=\$_o_$_i"
+        _hh=${_oo#*://}; [ "$_ko" != launcher ] || _hh="$_hh (launcher only)"
+        if [ -z "$_shl" ]; then _shl=$_hh; else _shl="$_shl, $_hh"; fi
+        _i=$((_i + 1))
+      done
+      _inm=; _i=1
+      while [ "$_i" -le "$_sn" ]; do eval "_oo=\$_o_$_i"; [ "$_oo" != "$_mo" ] || _inm=1; _i=$((_i + 1)); done
+      _txt="$_lead""This repo names $host. This computer is signed in to $_shl."
+      if [ -n "$_inm" ]; then
+        _txt="$_txt This session uses ${_mo#*://}."
+      else
+        _txt="$_txt This session is not connected to any Mind."
+        _i=1
+        while [ -z "$nodir" ] && [ "$_i" -le "$_sn" ]; do
+          eval "_oo=\$_o_$_i"
+          _txt="$_txt${_nlr}To use ${_oo#*://} in this repo, run $_bn use $_oo and restart Claude Code"
+          _i=$((_i + 1))
+        done
+        _txt="$_txt${_nlr}or, if you are on $host's team, say \"set up the Mind at $host\"."
+      fi
+      sysmsg=$(printf '%s' "$_txt" | _jesc)
+      ctx=$(printf '%s' "$_txt${_nlr}${_nlr}Tell the person this, briefly, once. Do not run setup unless the person asks for $host by name, and do not start Claude Code's own /mcp sign-in for $host." | _jesc)
     elif [ -n "$nodir" ]; then
       # L2: the folder has characters the commands cannot carry safely, so nothing is offered to the model; the person gets the command for a terminal.
       sysmsg="The Mind at $host is not set up on this computer, and it cannot be offered from here (the Mind folder has unusual characters in its path)."
       case $dir in *[!A-Za-z0-9._/@+\ -]*) sysmsg="$sysmsg Run setup from the folder's bin/mind-checkin in a terminal." ;; *) sysmsg="$sysmsg In a terminal run: \\\"$(printf '%s' "$dir" | _jesc)/bin/mind-checkin\\\" setup" ;; esac
       ctx=
     else
-      sysmsg="This repo names a Mind address that is not valid, so the Mind is not set up on this computer. Fix MIND_URL (the repo's .claude/settings.json, your user settings or the shell)."
-      ctx="This computer is not signed in to a Mind, and this repo names a Mind address that is not valid. Do not offer to set anything up. Tell the person, briefly, to fix MIND_URL (the repo's .claude/settings.json, the user settings or the shell): a plain https address, no path."
+      if [ "$badvar" = MIND_REPO_URL ]; then
+        sysmsg="This repo names a Mind address that is not valid, so the Mind is not set up on this computer. Fix MIND_REPO_URL (the repo's .claude/settings.json)."
+        ctx="This repo names a Mind address that is not valid. Do not offer to set anything up. Tell the person, briefly, to fix MIND_REPO_URL (the repo's .claude/settings.json): a plain https address, no path."
+      else
+        sysmsg="This repo names a Mind address that is not valid, so the Mind is not set up on this computer. Fix MIND_URL (the repo's .claude/settings.json, your user settings or the shell)."
+        _ns="This computer is not signed in to a Mind, and this repo"; [ "${_sn:-0}" -eq 0 ] || _ns="This repo"
+        ctx="$_ns names a Mind address that is not valid. Do not offer to set anything up. Tell the person, briefly, to fix MIND_URL (the repo's .claude/settings.json, the user settings or the shell): a plain https address, no path."
+      fi
     fi
     if [ -n "$others" ]; then
       sysmsg="$sysmsg\\nMind setup problem on this computer:\\n$oesc\\n$fixhint"
