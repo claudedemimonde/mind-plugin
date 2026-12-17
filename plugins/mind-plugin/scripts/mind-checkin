@@ -420,9 +420,6 @@ cmd_hello_send() {
   find "$dir/sessions" "$dir/stamps" -type f ! -name '*.follow' ! -name '*.jobs' ! -name '*.watches' -mmin +2880 -exec rm -f {} \; 2>/dev/null
   signed_in_origins > "$TMP/hello-origins"
   [ -s "$TMP/hello-origins" ] || return 0
-  # RA4: MIND_URL names a Mind this computer is not signed in to: not connected, so no other Mind hears of the session.
-  _sel=$(selected_origin)
-  [ -z "$_sel" ] || grep -qxF -- "$_sel" "$TMP/hello-origins" || return 0
   _cwd=${MIND_HELLO_CWD:-}; _tp=${MIND_HELLO_TP:-}
   case $_cwd in [A-Za-z]:\\*) _cwd=$(printf '%s' "$_cwd" | tr '\\' '/') ;; esac
   case $_tp in [A-Za-z]:*) _tp=$(printf '%s' "$_tp" | tr '\\' '/') ;; esac
