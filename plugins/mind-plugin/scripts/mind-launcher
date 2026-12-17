@@ -40,6 +40,8 @@
 #    name and moved) from fixed text with only already-checked values filled in, each one single-quoted by sq() (no eval), makes the session id with uuidgen, and
 #    runs `open -a Terminal <script>`; a failing open is `no-window`. The script deletes itself as its first line; leftovers older than a day are swept.
 #    No text from the wire reaches env or a command line.
+#  - RA7: every `claude` started here (bg, Terminal window, resume) gets `--settings {"env":{"MIND_URL":"<this launcher's origin>"}}`, which beats the repo's
+#    own settings. The origin is the sign-in's, through origin_of and origin_ok (no quote or backslash can reach the JSON), never repo text.
 #  - FR4: at version 8 an L or T line may carry one more, last field: the per-launch result key, 32 lower-case hex (`L <id> <repo> <n> <kind> <mode> <key>`,
 #    `T ... <alarm> <mode> <key>`), only to a Mac that said "result", and only after a mode field (so the field count is unambiguous). It is checked
 #    as ^[0-9a-f]{32}$ (anything else is bad-launch) and goes nowhere but into the fixed prompt, through the same sed fill as the other checked values;
@@ -72,8 +74,8 @@ TAB=$(printf '\t')
 NL='
 '
 # LU1: this launcher's own version, sent in every poll as `v`. The Mind keeps `LAUNCHER_MIN_V` (shared/src/fixLaunch.ts) and sends no line to a Mac below it.
-# Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4; v9 = `update`, LU12; v10 = `investigate`, IV8; v11 = `fixtodo`, FA7; v16 = PN4: `pinned` replaces `update` in `can` while bin/.pin exists; v12 = FA13/FA16 todo guide, per-attempt lock and sweep; v14 = fix sessions may fix Mind job PRs; v15 = RC1 job-result coalescing in mind-relay, a relay-only change that needs a bump so Macs at 14 get the `U` line; v17 = a pinned launcher started before .plugin-gen existed restarts when it appears); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
-LAUNCHER_V=17
+# Raise it with a launcher bug fix (or, as for SJ7's `focus`, a capability; v8 = `result`, FR4; v9 = `update`, LU12; v10 = `investigate`, IV8; v11 = `fixtodo`, FA7; v16 = PN4: `pinned` replaces `update` in `can` while bin/.pin exists; v12 = FA13/FA16 todo guide, per-attempt lock and sweep; v14 = fix sessions may fix Mind job PRs; v15 = RC1 job-result coalescing in mind-relay, a relay-only change that needs a bump so Macs at 14 get the `U` line; v17 = a pinned launcher started before .plugin-gen existed restarts when it appears; v18 = RA7: every claude it starts gets `--settings` with this launcher's own Mind); `LAUNCHER_V` must stay >= `LAUNCHER_MIN_V` (scripts/test/mind-launcher.test.sh checks).
+LAUNCHER_V=18
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
@@ -298,13 +300,21 @@ iv_prompt() {
 CODE=000
 ORIGIN=
 TOKEN=
+origin_of() { printf '%s' "$1" | sed -n -E 's|^([Hh][Tt][Tt][Pp][Ss]?://[^/?#]+).*|\1|p' | tr 'A-Z' 'a-z'; } # as in mind-checkin
+# launch_settings (RA7): sets SETTINGS to the --settings value for a claude started now, or returns 1. origin_ok's alphabet needs no JSON escaping.
+launch_settings() {
+  SETTINGS=
+  _lo=$(origin_of "$ORIGIN")
+  origin_ok "$_lo" || return 1
+  SETTINGS="{\"env\":{\"MIND_URL\":\"$_lo\"}}"
+}
 find_origin() { # the origin whose folder holds a launcher sign-in (MIND_URL picks one)
   ORIGIN=
   for _od in "$dir"/origins/*/; do
     [ -s "${_od}launcher/refresh" ] || continue
     _o=$(rd "${_od}origin" | head -n 1)
     case $_o in https://?*|http://127.0.0.1*|http://localhost*) ;; *) continue ;; esac
-    if [ -n "${MIND_URL:-}" ] && [ "$_o" != "${MIND_URL%/}" ]; then continue; fi
+    if [ -n "${MIND_URL:-}" ] && [ "$(origin_of "$_o")" != "$(origin_of "$MIND_URL")" ]; then continue; fi
     ORIGIN=$_o
     return 0
   done
@@ -453,7 +463,7 @@ start_terminal() {
     printf 'cd -- %s || exit 1\n' "$(sq "$wt")"
     # IV7: `terminal` is a plain Terminal window: the Code Mode variable is unset, not on.
     if [ "$_mode" = terminal ]; then _cm='-u CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'; else _cm='CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1'; fi
-    printf 'exec env -u LC_ALL %s %s --name %s --session-id %s %s\n' "$_cm" "$(sq "$claude")" "$(sq "$sname")" "$(sq "$_sid")" "$(sq "$prompt")"
+    printf 'exec env -u LC_ALL %s %s --name %s --session-id %s --settings %s %s\n' "$_cm" "$(sq "$claude")" "$(sq "$sname")" "$(sq "$_sid")" "$(sq "$SETTINGS")" "$(sq "$prompt")"
   } > "$_tmp" 2>/dev/null && chmod 700 "$_tmp" && mv -f "$_tmp" "$_cmd" || { rm -f "$_tmp"; fail_launch "$lid" claude-failed; return 0; }
   [ -z "${IV_REC:-}" ] || ses_record "$_sid" "$wt" # IV7: only an investigation writes the SJ4 record here
   if ! "$_open" -a Terminal "$_cmd" >/dev/null 2>&1 </dev/null; then rm -f "$_cmd"; fail_launch "$lid" no-window; return 0; fi
@@ -466,9 +476,10 @@ start_terminal() {
 # start_session LID WORKTREE NAME PROMPT LOCKFILE LABEL [MODE]: start the session in the worktree and post its result (FS7, PB6, FO7). bg = claude --bg.
 start_session() {
   lid=$1; wt=$2; sname=$3; prompt=$4; lock=$5; label=$6
+  launch_settings || { fail_launch "$lid" claude-failed; return 0; }
   case ${7:-bg} in code-mode|terminal) start_terminal "$lid" "$wt" "$sname" "$prompt" "$lock" "$label" "$7"; return 0 ;; esac
   cout="$T/claude.out"
-  ( umask 022; cd "$wt" 2>/dev/null && exec env -u LC_ALL -u CLAUDE_CODE_EXPERIMENTAL_CODE_MODE "$claude" --bg --name "$sname" "$prompt" ) >"$cout" 2>&1 </dev/null
+  ( umask 022; cd "$wt" 2>/dev/null && exec env -u LC_ALL -u CLAUDE_CODE_EXPERIMENTAL_CODE_MODE "$claude" --bg --name "$sname" --settings "$SETTINGS" "$prompt" ) >"$cout" 2>&1 </dev/null
   rc=$?
   sed "s/$ESC\\[[0-9;?]*[A-Za-z]//g" "$cout" > "$cout.clean" 2>/dev/null
   if grep -q "not trusted" "$cout.clean" 2>/dev/null; then fail_launch "$lid" no-trust; return 0; fi
@@ -758,7 +769,7 @@ end tell
 return "none"
 end run'
 OSA_ITERM_RESUME='on run argv
-set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --resume " & quoted form of (item 2 of argv)
+set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --settings " & quoted form of (item 3 of argv) & " --resume " & quoted form of (item 2 of argv)
 tell application "iTerm"
 activate
 set w to (create window with default profile)
@@ -767,7 +778,7 @@ end tell
 return "ok"
 end run'
 OSA_TERM_RESUME='on run argv
-set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --resume " & quoted form of (item 2 of argv)
+set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --settings " & quoted form of (item 3 of argv) & " --resume " & quoted form of (item 2 of argv)
 tell application "Terminal"
 activate
 do script theCmd
@@ -891,7 +902,8 @@ focus_decide() {
     dead)
       [ -n "$2" ] || { FOUTCOME=ended; return 0; } # review H2: never resume on the first press
       if [ -z "$R_cwd" ] || [ ! -d "$R_cwd" ]; then FOUTCOME=folder-gone; return 0; fi
-      if [ "$R_app" = iterm ]; then osa "$OSA_ITERM_RESUME" "$R_cwd" "$1"; else osa "$OSA_TERM_RESUME" "$R_cwd" "$1"; fi
+      launch_settings || { FOUTCOME=failed; return 0; }
+      if [ "$R_app" = iterm ]; then osa "$OSA_ITERM_RESUME" "$R_cwd" "$1" "$SETTINGS"; else osa "$OSA_TERM_RESUME" "$R_cwd" "$1" "$SETTINGS"; fi
       osa_outcome resumed
       return 0 ;;
   esac
