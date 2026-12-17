@@ -18,6 +18,7 @@
 #   plugins    (installed_plugins.json) print "name<TAB>installPath" for every plugin entry; name is
 #              the key up to the first @. Keys with an escape are skipped; in a path only \\ and \/ are
 #              decoded (to /), any other escape skips the entry.
+#   repo       PN7 (repo settings.json): print auto or the first 12 hex digits of the enabled Mind plugin's pin.
 #   pin        PN1 (MIND_PIN_KIND=market, MIND_MARKET=<name>; known_marketplaces.json): print the marketplace's source.ref, else its source.sha,
 #              when it is a string. With MIND_PIN_KIND=plugin (installed_plugins.json): print "installPath<TAB>gitCommitSha" for every entry of
 #              mind-plugin@<MIND_MARKET> that has both (paths decoded as in `plugins`). The caller checks the 40-hex shape.
@@ -157,6 +158,42 @@ function member(obj, key,   i, found) {   # index of member `key` in object obj,
   return found
 }
 
+function field(obj, key,   m) {
+  m = member(obj, key)
+  return m > 0 ? CH[obj, m] : 0
+}
+
+function market_ref(entry,   src, ref) {
+  src = field(entry, "source")
+  ref = field(src, "ref")
+  if (KIND[ref] != "s") ref = field(src, "sha")
+  return KIND[ref] == "s" ? V[ref] : ""
+}
+
+function repo_market(root,   plugins, markets, i, key, enabled, entry, m, update, ref) {
+  if (!field(field(root, "env"), "MIND_URL")) return ""
+  plugins = field(root, "enabledPlugins")
+  markets = field(root, "extraKnownMarketplaces")
+  for (i = 1; i <= N[plugins]; i++) {
+    key = KEY[plugins, i]
+    if (key !~ /^mind-plugin@[A-Za-z0-9._-]+$/) continue
+    enabled = field(plugins, key)
+    if (KIND[enabled] != "l" || at(S[enabled]) != "t") continue
+    entry = field(markets, substr(key, index(key, "@") + 1))
+    if (KIND[entry] != "o") continue
+    m = member(entry, "autoUpdate")
+    if (m != 0) {
+      update = CH[entry, m]
+      if (KIND[update] != "l") continue
+      if (at(S[update]) == "t") return "auto"
+      if (at(S[update]) != "f") continue
+    }
+    ref = market_ref(entry)
+    if (length(ref) == 40 && ref ~ /^[0-9a-fA-F]+$/) return substr(ref, 1, 12)
+  }
+  return ""
+}
+
 function jesc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
 
 # A hook object whose whole command is what install writes: sh '<path>/mind-checkin-hook.sh', with
@@ -276,6 +313,7 @@ END {
   if (root) { ws(); if (pos <= len) { root = 0; ERR = "trailing text" } }
   if (!root || KIND[root] != "o") { if (ERR != "") print ERR > "/dev/stderr"; exit 3 }
   if (mode == "check") exit 0
+  if (mode == "repo") { print repo_market(root); exit 0 }
 
   hm = member(root, "hooks")
   if (hm < 0) { print "hooks appears twice" > "/dev/stderr"; exit 3 }
@@ -309,13 +347,8 @@ END {
     if (ENVIRON["MIND_PIN_KIND"] == "market") {
       m = member(root, mk)
       if (m <= 0 || KIND[CH[root, m]] != "o") exit 0
-      sm = member(CH[root, m], "source")
-      if (sm <= 0 || KIND[CH[CH[root, m], sm]] != "o") exit 0
-      so = CH[CH[root, m], sm]
-      for (w = 1; w <= 2; w++) {
-        rm = member(so, w == 1 ? "ref" : "sha")
-        if (rm > 0 && KIND[CH[so, rm]] == "s") { print V[CH[so, rm]]; exit 0 }
-      }
+      ref = market_ref(CH[root, m])
+      if (ref != "") print ref
       exit 0
     }
     pm = member(root, "plugins")

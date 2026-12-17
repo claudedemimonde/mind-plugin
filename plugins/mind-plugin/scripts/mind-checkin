@@ -1460,8 +1460,11 @@ machine_checks_early() {
   elif ! grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 3 -- repo-settings "this repository is not one of the Mind's"
   else
     _rs="$_top/.claude/settings.json"
-    if grep -q 'extraKnownMarketplaces' "$_rs" 2>/dev/null && grep -Eq '"autoUpdate" *: *true' "$_rs" 2>/dev/null && grep -Eq '"mind-plugin@[A-Za-z0-9._-]+" *: *true' "$_rs" 2>/dev/null && grep -q '"MIND_URL"' "$_rs" 2>/dev/null; then
+    _market=$(LC_ALL=C MIND_MODE=repo awk -f "$here/mind-checkin-settings.awk" "$_rs" 2>/dev/null) || _market=
+    if [ "$_market" = auto ]; then
       chk 3 ok repo-settings "$_rs lists a Mind marketplace with autoUpdate, enables the plugin and sets env.MIND_URL"
+    elif [ -n "$_market" ]; then
+      chk 3 ok repo-settings "$_rs pins the Mind plugin to $_market, enables the plugin and sets env.MIND_URL"
     else
       plugin_mkt
       # MO14 1c: a person who installed the plugin themselves (user scope) can never fix this file, so for them it is a note, not a fault.
@@ -1472,7 +1475,7 @@ machine_checks_early() {
       done < "$TMP/origins"
       [ -n "$_fo" ] || _fo=$(head -n 1 "$TMP/origins" 2>/dev/null || :)
       if [ -n "$PLUGIN_USER" ]; then chk 3 -- repo-settings "note: $_rs does not list a Mind marketplace and enable the plugin, so people who clone this repo get no Mind plugin; the plugin is installed on this computer ($PLUGIN_USER, user scope), so nothing is wrong here"
-      else chk 3 '!!' repo-settings "$_rs does not list a Mind marketplace with autoUpdate and enable the plugin and set env.MIND_URL, so people who clone this repo get no Mind plugin" "add extraKnownMarketplaces (autoUpdate true), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$_fo\"} to $_rs"; fi
+      else chk 3 '!!' repo-settings "$_rs does not fully configure the Mind plugin for people who clone this repo" "set extraKnownMarketplaces.${MKT:-mind} (autoUpdate true or a 40-hex source.ref or source.sha with autoUpdate false or omitted), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_URL\": \"$_fo\"} in $_rs"; fi
     fi
   fi
   # 4: the installed scripts are at least as new as the newest plugin's (PU7: a gen compare; an older sibling copy never fails it).
@@ -1620,13 +1623,13 @@ US=$(printf '\037')
 BOTH_FIX="keep one: claude plugin uninstall <the one you do not want>"
 # No copy installed: the public marketplace (claudedemimonde/project-mind is private, so most people cannot add it).
 INSTALL_FIX="claude plugin marketplace add claudedemimonde/mind-plugin${US}claude plugin install mind-plugin@mind --scope user"
-# update_fix LEAD: what to do about an old plugin. Two copies: the uninstall row, never an update command. Else LEAD, then the two update lines.
+# update_fix LEAD: what to do about an old plugin. Two copies: the uninstall row. Pinned marketplace: move the pin. Otherwise give the update steps.
 update_fix() {
   plugin_mkt
   _nu=0; for _k in $PLUGIN_ACTIVE; do _nu=$((_nu + 1)); done
   if [ "$_nu" -gt 1 ]; then printf '%s' "$BOTH_FIX"
   elif [ -z "$MKT" ] && [ "$_nu" = 0 ] && [ -z "$PLUGIN_OFF" ]; then printf '%s. If that does not help, install the plugin:%s%s' "$1" "$US" "$INSTALL_FIX"
-  elif [ -f "$dir/bin/.pin" ] || { [ -n "$MKT" ] && [ -n "$(pin_market_ref "$MKT")" ]; }; then printf '%s. This computer is pinned: move the pin in the repo settings (the marketplace ref), not with claude plugin update' "$1"
+  elif [ -f "$dir/bin/.pin" ] || { [ -n "$MKT" ] && [ -n "$(pin_market_ref "$MKT")" ]; }; then printf '%s' 'To update, move the pin in the repo settings (the marketplace source.ref or source.sha)'
   elif [ -z "$MKT" ]; then printf '%s. To hurry it, run claude plugin list and update the marketplace your mind-plugin comes from' "$1"
   else printf '%s. To hurry it, run:%sclaude plugin marketplace update %s%sclaude plugin update mind-plugin@%s' "$1" "$US" "$MKT" "$US" "$MKT"; fi
 }
