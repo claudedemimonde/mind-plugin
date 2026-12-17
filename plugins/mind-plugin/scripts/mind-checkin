@@ -24,7 +24,7 @@
 #   mind-checkin self-update --rollback      LU14: put the .prev copies back
 #                                              PN3/PN4: all three do nothing (the last two exit 1) while bin/.pin exists
 #   mind-checkin pin | pin off               PN2: print the pin recorded in bin/.pin (a pinned Mind plugin keeps bin at exactly that commit); `off` removes it
-#   mind-checkin hello [on | off]            BS3: send the session title and a snippet of the first prompt (off: folder name only)
+#   mind-checkin hello [on | off | none]            BS3: send the session title and a snippet of the first prompt (off: folder name only, none: no hello)
 #   mind-checkin watch KIND TARGET [--until D] [--note T] [--task ID] [--mind ORIGIN]   BT30: ask the Mind to wake this session when it happens
 #   mind-checkin watch time every:60m [--until 1d]   BT53: ONE repeating watch that wakes this session every 15 minutes to 24 hours (every:1h = every:60m)
 #   mind-checkin unwatch ID [--force] | watches | wait ID [--max D] [--after SEQ]   BT30/BT37: remove one, list this session's, or block until one fires (run in the background);
@@ -368,8 +368,15 @@ hello_chars() { _c1=$(printf '%s' "$1" | tr -d '\200-\277' | wc -c); _c2=$(print
 # JSON string body: \ and " escaped (the text has no control bytes). cq then escapes a whole JSON text for curl's config file, as the \" in cmd_send.
 hjs() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 cq() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
-hello_on() { [ "$(rd "$dir/hello" | head -n 1)" = on ]; }
-# BS3 repo fallback: stdin is the transcript tail; MIND_REPOS names this machine's list of Mind repos (lower-case owner/name lines); MIND_CWD is the
+hello_mode() {
+  if [ "${MIND_HELLO:-}" = 0 ]; then echo none; return; fi
+  case $(rd "$dir/hello" | head -n 1) in
+    on) echo on ;;
+    none) echo none ;;
+    *) echo off ;;
+  esac
+}
+# BS3 repo fallback: stdin is the transcript tail; MIND_REPOS names one Mind's list of repos (lower-case owner/name lines); MIND_CWD is the
 # session's cwd. Counts, per listed repo, its mentions as owner/name (github.com/owner/name included, a ".git" after it too) with no other name
 # character on either side, and
 # as the path segment <cwd>/<name>/; prints the most-mentioned repo, and nothing on a tie or when none is mentioned.
@@ -402,6 +409,8 @@ END { best = ""; top = 0; tie = 0
 # path come in MIND_HELLO_CWD / MIND_HELLO_TP. Per signed-in origin: step 1 (the session, its repo and branch); only when the answer says known:true, step 2
 # (title, snippet), and only when they changed. Never prints; the caller exits 0.
 cmd_hello_send() {
+  _mode=$(hello_mode)
+  [ "$_mode" != none ] || return 0
   sid=$(sanitize "${1:-}")
   # The server takes only a Claude Code session id, a lower-case UUID (FOCUS_SESSION_ID_RE); it also names the files below.
   case $sid in ????????-????-????-????-????????????) ;; *) return 0 ;; esac
@@ -415,26 +424,34 @@ cmd_hello_send() {
   case $_cwd in [A-Za-z]:\\*) _cwd=$(printf '%s' "$_cwd" | tr '\\' '/') ;; esac
   case $_tp in [A-Za-z]:*) _tp=$(printf '%s' "$_tp" | tr '\\' '/') ;; esac
   # repo and branch: git's own answer; no git, no repo, a detached HEAD: null.
-  repo=null; branch=null
+  _git_repo=; branch=null
   if [ -n "$_cwd" ] && [ -d "$_cwd" ] && command -v git >/dev/null 2>&1; then
     _url=$(git -c core.fsmonitor=false -C "$_cwd" config --get remote.origin.url 2>/dev/null | head -n 1)
-    _r=$(repo_of_url "$_url")
-    [ -z "$_r" ] || { _e=$(hjs "$_r"); repo="\"$_e\""; }
+    _git_repo=$(repo_of_url "$_url")
     _b=$(git -c core.fsmonitor=false -C "$_cwd" symbolic-ref --short -q HEAD 2>/dev/null | head -n 1)
     [ -z "$_b" ] || { _b=$(hello_clean "$_b" 200); [ -z "$_b" ] || { _e=$(hjs "$_b"); branch="\"$_e\""; }; }
   fi
   _tpok=
   case $_tp in /*.jsonl|[A-Za-z]:/*.jsonl) [ -f "$_tp" ] && [ -r "$_tp" ] && _tpok=1 ;; esac
-  # The cwd is no GitHub repo (a session started in a folder that holds many repos, such as ~/src): the repo the session works on, read from the
-  # transcript tail (the last 256 KB): the one of this machine's Mind repos ($dir/repos) mentioned most, as owner/name, github.com/owner/name or the
-  # path segment <cwd>/<name>/ (HELLO_REPO_AWK). A tie or no mention: no repo. The branch stays null: the cwd's branch is not that repo's. Read on
-  # this machine only, and what goes out is a repo name from the Mind's own list, so this needs no "hello on". A cwd that is a repo always wins.
-  if [ "$repo" = null ] && [ -n "$_tpok" ] && [ -s "$dir/repos" ]; then
-    _r=$(tail -c 262144 "$_tp" 2>/dev/null | MIND_REPOS="$dir/repos" MIND_CWD="$_cwd" awk "$HELLO_REPO_AWK" 2>/dev/null | head -n 1)
-    case $_r in ''|*[!a-z0-9._/-]*) ;; */*) branch=null; repo="\"$_r\"" ;; esac
-  fi
-  # Still no GitHub repo: no Mind can know the session (the server's step 1 needs owner/name), so nothing goes out, not even the branch.
-  [ "$repo" != null ] || return 0
+  # PN9, PN11: choose recipients before any token refresh or prompt caching. A git repo wins.
+  # Outside one, guess independently from each eligible Mind's own list and the last 256 KB.
+  _selected=$(selected_origin)
+  _count=$(wc -l < "$TMP/hello-origins")
+  [ -n "$_git_repo" ] || branch=null
+  while IFS= read -r _o; do
+    [ -z "$_selected" ] || [ "$_o" = "$_selected" ] || continue
+    _repos=$(odir "$_o")/repos
+    _r=$_git_repo
+    if [ -z "$_r" ]; then
+      [ -n "$_tpok" ] && [ -s "$_repos" ] || continue
+      _r=$(tail -c 262144 "$_tp" 2>/dev/null | MIND_REPOS="$_repos" MIND_CWD="$_cwd" awk "$HELLO_REPO_AWK" 2>/dev/null | head -n 1)
+      [ -n "$_r" ] || continue
+    elif [ -z "$_selected" ] && [ "$_count" -gt 1 ]; then
+      grep -qixF -- "$_r" "$_repos" 2>/dev/null || continue
+    fi
+    printf '%s\t%s\n' "$_o" "$_r"
+  done < "$TMP/hello-origins" > "$TMP/hello-targets"
+  [ -s "$TMP/hello-targets" ] || return 0
   # machine: the launcher's id, else the host name.
   _m=$(rd "$dir/machine-id" | head -n 1)
   case $_m in ''|*[!0-9a-f]*) _m= ;; esac
@@ -450,7 +467,7 @@ cmd_hello_send() {
   _fold=$(hello_clean "$(printf '%s' "$_base" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')" 61)
   [ -n "$_fold" ] && [ "$(hello_chars "$_fold")" -le 60 ] || _fold="Claude Code session"
   title=$_fold; snippet=
-  if hello_on && [ -n "$_tpok" ]; then
+  if [ "$_mode" = on ] && [ -n "$_tpok" ]; then
     _size=$(wc -c < "$_tp" 2>/dev/null) || _size=0
     _cut=0; [ "$_size" -gt 262144 ] && _cut=1
     _t=$(tail -c 262144 "$_tp" 2>/dev/null | MIND_CUT=$_cut awk "$HELLO_LIB$TAB$HELLO_TITLE_AWK" 2>/dev/null | head -n 1) || _t=
@@ -469,7 +486,8 @@ cmd_hello_send() {
   # PP34: the plugin's name may sit in several origins' lists; its bindings go only to the origin a send would pick (MIND_URL's, or the one
   # origin that lists it). Worked out before the loop: origin_for_server sets _o.
   _pown=; if origin_for_server "$PLUGIN_SERVER" 2>/dev/null; then _pown=$ORIGIN; fi
-  while IFS= read -r _o; do
+  while IFS=$TAB read -r _o _r; do
+    repo="\"$_r\""
     access_token "$_o" || continue
     _ids=
     _n=0
@@ -506,18 +524,20 @@ HELLO_EOF
     case $CODE in
       2??) { grep -vF -- "$_ok " "$dir/sessions/$sid.hello-sent" 2>/dev/null | tail -n 9; printf '%s %s %s\n' "$_ok" "$_sum" "$_now"; } > "$dir/sessions/$sid.hello-sent.tmp.$$" && mv -f "$dir/sessions/$sid.hello-sent.tmp.$$" "$dir/sessions/$sid.hello-sent" ;;
     esac
-  done < "$TMP/hello-origins"
+  done < "$TMP/hello-targets"
   return 0
 }
 
-# mind-checkin hello on|off|(nothing): whether this machine sends the title and a snippet of the first prompt (BS3). Off sends the folder name only.
+# mind-checkin hello on|off|none|(nothing): whether this machine sends the title and a snippet of the first prompt (BS3). Off sends the folder name only.
 cmd_hello() {
   case ${1:-} in
     on) mkdir -p "$dir" && wr "$dir/hello" on || die "cannot write $dir/hello"
         printf 'session hello: on. Sessions in repos of your Minds send their title and the first 200 characters of the first prompt (secrets cut out) to those Minds.\n' ;;
     off) rm -f "$dir/hello"; printf 'session hello: off. Sessions send the folder name only, and no prompt text.\n' ;;
-    '') if hello_on; then printf 'session hello: on\n'; else printf 'session hello: off\n'; fi ;;
-    *) die "usage: mind-checkin hello on | off" ;;
+    none) mkdir -p "$dir" && wr "$dir/hello" none || die "cannot write $dir/hello"
+          printf 'session hello: none\n' ;;
+    '') printf 'session hello: %s\n' "$(hello_mode)" ;;
+    *) die "usage: mind-checkin hello on | off | none" ;;
   esac
 }
 
@@ -1612,9 +1632,17 @@ machine_checks_early() {
   _top=$(git rev-parse --show-toplevel 2>/dev/null) || _top=
   _slug=
   [ -z "$_top" ] || _slug=$(git remote get-url origin 2>/dev/null | sed -n -E 's#^.*[:/]([^/:]+/[^/]+)$#\1#p' | sed 's#\.git$##' | tr 'A-Z' 'a-z')
+  # PN11: checks 3 and 11 share the first match across all signed-in Minds.
+  _repo_origin=; _has_repos=
+  while IFS= read -r _oo; do
+    _repos=$(odir "$_oo")/repos
+    [ -s "$_repos" ] || continue
+    _has_repos=1
+    if [ -n "$_slug" ] && grep -qixF -- "$_slug" "$_repos" 2>/dev/null; then _repo_origin=$_oo; break; fi
+  done < "$TMP/origins"
   if [ -z "$_slug" ]; then chk 3 -- repo-settings "not inside a git repository with an origin"
-  elif ! [ -s "$dir/repos" ]; then chk 3 -- repo-settings "the Mind has not sent its list of repos to this computer yet"
-  elif ! grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 3 -- repo-settings "this repository is not one of the Mind's"
+  elif [ -z "$_has_repos" ]; then chk 3 -- repo-settings "the Mind has not sent its list of repos to this computer yet"
+  elif [ -z "$_repo_origin" ]; then chk 3 -- repo-settings "this repository is not one of the Mind's"
   else
     _rs="$_top/.claude/settings.json"
     _market=$(LC_ALL=C MIND_MODE=repo awk -f "$here/mind-checkin-settings.awk" "$_rs" 2>/dev/null) || _market=
@@ -1626,14 +1654,8 @@ machine_checks_early() {
     else
       plugin_mkt
       # MO14 1c: a person who installed the plugin themselves (user scope) can never fix this file, so for them it is a note, not a fault.
-      # D-826: the Mind whose repo list holds this repo; the first signed-in origin only when none does.
-      _fo=
-      while IFS= read -r _oo; do
-        grep -qixF -- "$_slug" "$(odir "$_oo")/repos" 2>/dev/null && { _fo=$_oo; break; }
-      done < "$TMP/origins"
-      [ -n "$_fo" ] || _fo=$(head -n 1 "$TMP/origins" 2>/dev/null || :)
       if [ -n "$PLUGIN_USER" ]; then chk 3 -- repo-settings "note: $_rs does not list a Mind marketplace and enable the plugin, so people who clone this repo get no Mind plugin; the plugin is installed on this computer ($PLUGIN_USER, user scope), so nothing is wrong here"
-      else chk 3 '!!' repo-settings "$_rs does not fully configure the Mind plugin for people who clone this repo (env.MIND_REPO_URL, or MIND_URL)" "set extraKnownMarketplaces.${MKT:-mind} (autoUpdate true or a 40-hex source.ref or source.sha with autoUpdate false or omitted), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_REPO_URL\": \"$_fo\"} in $_rs (MIND_REPO_URL is a hint only the plugin reads; it never beats a person's own MIND_URL)"; fi
+      else chk 3 '!!' repo-settings "$_rs does not fully configure the Mind plugin for people who clone this repo (env.MIND_REPO_URL, or MIND_URL)" "set extraKnownMarketplaces.${MKT:-mind} (autoUpdate true or a 40-hex source.ref or source.sha with autoUpdate false or omitted), enabledPlugins \"mind-plugin@${MKT:-mind}\": true and \"env\": {\"MIND_REPO_URL\": \"$_repo_origin\"} in $_rs (MIND_REPO_URL is a hint only the plugin reads; it never beats a person's own MIND_URL)"; fi
     fi
   fi
   # 4: the installed scripts are at least as new as the newest plugin's (PU7: a gen compare; an older sibling copy never fails it).
@@ -1662,11 +1684,8 @@ machine_checks_early() {
 # trailing slash: Claude Code fills in ${MIND_URL}/mcp exactly as written). --: unset, and this repo is in no signed-in Mind's repo list.
 machine_check_mind_url() {
   _fix11='add "env": {"MIND_URL": "<this Mind>"} to ~/.claude/settings.json as your own default (signing in writes it when only one Mind is signed in), or run '"$dir"'/bin/mind-checkin use <origin> for this checkout only; a repo names its Mind with env.MIND_REPO_URL (a hint that never beats yours), or with MIND_URL in its .claude/settings.json; no trailing slash'
-  _top=$(git rev-parse --show-toplevel 2>/dev/null) || _top=
-  _slug=
-  [ -z "$_top" ] || _slug=$(git remote get-url origin 2>/dev/null | sed -n -E 's#^.*[:/]([^/:]+/[^/]+)$#\1#p' | sed 's#\.git$##' | tr 'A-Z' 'a-z')
   if [ -z "${MIND_URL:-}" ]; then
-    if [ -n "$_slug" ] && grep -qixF -- "$_slug" "$dir/repos" 2>/dev/null; then chk 11 '!!' mind-url "MIND_URL is not set, so the plugin's MCP server cannot start in this repo" "$_fix11"
+    if [ -n "$_repo_origin" ]; then chk 11 '!!' mind-url "MIND_URL is not set, so the plugin's MCP server cannot start in this repo" "$_fix11"
     else chk 11 -- mind-url "MIND_URL is not set, and this repository is not one of the Mind's"; fi
   elif [ "$(origin_of "$MIND_URL")" = "$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')" ] && origin_ok "$(printf '%s' "$MIND_URL" | tr 'A-Z' 'a-z')"; then chk 11 ok mind-url "this session's Mind is $MIND_URL"
   else chk 11 '!!' mind-url "MIND_URL is not a plain origin (no path, no trailing slash, https:// unless local)" "$_fix11"; fi # MO3: the value is never echoed (a repo chooses it, and this line reaches the model)
@@ -1718,13 +1737,10 @@ setup_header() {
 }
 
 # PP19 check 3, server half: a token reply may carry "repos":"owner/a owner/b" (lower-case slugs, space separated). Keep the well-formed
-# ones, at most 200, one per line in $dir/repos (the file check 3 reads). No such field: the file stays as it is; an empty one empties it.
+# ones, at most 200, one per line in the origin folder ($1/repos). No such field: the file stays as it is; an empty one empties it.
 save_repos() {
   grep -Eq '"repos" *: *"' "$TMP/body" 2>/dev/null || return 0
   { jstr repos | tr ' ' '\n' | grep -E '^[a-z0-9._-]+/[a-z0-9._-]+$' | head -n 200; } > "$TMP/repos.new" 2>/dev/null || :
-  mkdir -p "$dir" 2>/dev/null
-  (umask 077; cp "$TMP/repos.new" "$dir/repos.tmp.$$") 2>/dev/null && chmod 600 "$dir/repos.tmp.$$" 2>/dev/null && mv -f "$dir/repos.tmp.$$" "$dir/repos" 2>/dev/null || rm -f "$dir/repos.tmp.$$"
-  # D-826: also per origin ($1 = the origin's folder), so check 3's fix can name the Mind whose list holds this repo.
   if [ -n "${1:-}" ] && [ -d "$1" ]; then
     (umask 077; cp "$TMP/repos.new" "$1/repos.tmp.$$") 2>/dev/null && chmod 600 "$1/repos.tmp.$$" 2>/dev/null && mv -f "$1/repos.tmp.$$" "$1/repos" 2>/dev/null || rm -f "$1/repos.tmp.$$"
   fi
@@ -1895,7 +1911,11 @@ cmd_doctor() {
   machine_check_mind_url
   plugin_current_check ${brief:+brief}
   pin_check
-  if hello_on; then chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo"; else chk 13 ok hello "off: sessions send the folder name only (turn on: $dir/bin/mind-checkin hello on)"; fi
+  case $(hello_mode) in
+    none) chk 13 ok "session hello" none ;;
+    on) chk 13 ok hello "on: sessions send their title and a first-prompt snippet to Minds that know their repo" ;;
+    off) chk 13 ok hello "off: sessions send the folder name only (turn on: $dir/bin/mind-checkin hello on)" ;;
+  esac
   # the report
   if [ -n "$brief" ]; then awk -F"$TAB" '$2 == "!!"' "$TMP/checks" > "$TMP/shown"; else cp "$TMP/checks" "$TMP/shown"; fi
   if [ "$fmt" = json ]; then
@@ -1955,7 +1975,11 @@ cmd_status() {
       else
         printf 'ok  messages to your sessions: off (check-in only). To turn them on, %s\n' "$(relogin_words run)"
       fi
-      if hello_on; then printf 'ok  session hello: on (title and a snippet of the first prompt go to Minds that know the repo)\n'; else printf 'ok  session hello: off (folder name only). To turn it on: %s/bin/mind-checkin hello on\n' "$dir"; fi
+      case $(hello_mode) in
+        none) printf 'ok  session hello: none\n' ;;
+        on) printf 'ok  session hello: on (title and a snippet of the first prompt go to Minds that know the repo)\n' ;;
+        off) printf 'ok  session hello: off (folder name only). To turn it on: %s/bin/mind-checkin hello on\n' "$dir" ;;
+      esac
       if [ "$plugin" = 1 ] && [ "$conn" = 0 ]; then
         printf 'ok  Claude Code hooks: PostToolUse and Stop come from the plugin\n'
       else
@@ -2313,7 +2337,6 @@ launcher_auto_add() {
     fi
     if [ -e "${_od}repos" ]; then _rf="${_od}repos"
     elif [ -e "${_od}launcher/repos" ]; then _rf="${_od}launcher/repos"
-    elif [ -z "$_want" ]; then _rf="$dir/repos"
     else continue; fi
     if [ -s "$_rf" ] && awk -v r="$_r" '{ for (i = 1; i <= NF; i++) if (tolower($i) == tolower(r)) { f = 1; exit } } END { exit !f }' "$_rf" 2>/dev/null; then
       _listed=1; break
@@ -3301,5 +3324,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac
