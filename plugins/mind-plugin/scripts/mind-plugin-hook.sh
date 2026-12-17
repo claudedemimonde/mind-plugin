@@ -799,7 +799,7 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=
   # It is offered when check 1 failed, or when this computer holds no sign-in for MIND_URL's own origin (it may be signed in to another Mind).
   # RA1/RA2: R is the repo's address (MIND_REPO_URL, else a committed MIND_URL); S is what this computer is signed in to (a sign-in marked dead by RA3 does not count; a
   # launcher-only one counts and is shown as such; localhost origins are ignored unless R or the session's MIND_URL is that origin). Every host passes the plain-origin check before it goes into a text.
-  # R in S: nothing new. S empty: the offer above. Otherwise no setup offer, only what this repo names, what this computer holds and how to pick (ra2).
+  # R in S: nothing new, except the worktree hint (RA6) when this checkout lacks the person's recorded choice of another signed-in Mind. S empty: the offer above. Otherwise no setup offer, only what this repo names, what this computer holds and how to pick (ra2).
   offer=; badurl=; nodir=; host=; ra2=; badvar=MIND_URL
   _plain() { # URL: _po = the lower-case plain origin (scheme, host, optional port, nothing else), or empty
     _po=; _pm=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
@@ -879,8 +879,9 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=
   if [ -n "$offer" ] || [ -n "$badurl" ] || [ -n "$nodir" ] || [ -n "$ra2" ] || [ -n "$hint" ]; then
     others=$(printf '%s\n' "$report" | grep -Ev '^!! +1 ' || :)
     oesc=$(printf '%s' "$others" | _jesc)
+    _nl='\n'
     if [ -n "$offer" ]; then
-      _d=$dir; _nl='\n'
+      _d=$dir
       _this=computer; [ -z "$IS_DARWIN" ] || _this=Mac
       sysmsg="The Mind at $host is not set up on this $_this. If you know this Mind, say \\\"set up the Mind\\\" (or run /mind-plugin:setup)."
       ctx="This computer is not signed in to the Mind at $host, which this repo names. Offer to set it up, and do nothing about it until the person answers. Ask the person once, naming the host: Set up the Mind at $host on this computer? If they do not know that Mind, or say no, stop and do not ask again in this session."
