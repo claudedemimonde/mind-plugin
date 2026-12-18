@@ -724,6 +724,10 @@ if [ -n "$_work" ]; then
       if [ -n "$pin_ok" ] && need_copy; then
         find "$bin" -maxdepth 1 -name '*.tmp.*' -mmin +1 -exec rm -f {} + 2>/dev/null # what a killed copy left
         ok=1
+        # PN16: the release keys self-update checks signed releases against; first, so the hook stays the last file copied; not part of .files-gen, a failed copy leaves the old keys.
+        if [ -f "$src/allowed_signers" ]; then
+          cp "$src/allowed_signers" "$bin/allowed_signers.tmp.$$" && mv -f "$bin/allowed_signers.tmp.$$" "$bin/allowed_signers" || rm -f "$bin/allowed_signers.tmp.$$"
+        fi
         for f in $FILES; do
           # Written to a temp name and moved over the old file: a running sh keeps reading the old one.
           if cp "$src/$f" "$bin/$f.tmp.$$" && chmod 755 "$bin/$f.tmp.$$" && mv -f "$bin/$f.tmp.$$" "$bin/$f"; then :; else rm -f "$bin/$f.tmp.$$"; ok=; break; fi

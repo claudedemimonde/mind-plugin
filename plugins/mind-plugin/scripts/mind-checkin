@@ -763,6 +763,35 @@ su_rollback() {
   exit 0
 }
 
+# PN16: su_enforcing is true when the allowed_signers already in bin holds a key (a line that is not blank and not a comment).
+su_enforcing() { [ -f "$dir/bin/allowed_signers" ] && grep -qv '^[[:space:]]*\(#\|$\)' "$dir/bin/allowed_signers" 2>/dev/null; }
+# su_refuse WHY: the release's signature did not check: log once, remember it for doctor check 12, exit 1 with nothing copied.
+su_refuse() {
+  printf '%s\n' "$1" > "$dir/bin/.release-refused.tmp.$$" && mv -f "$dir/bin/.release-refused.tmp.$$" "$dir/bin/.release-refused" || rm -f "$dir/bin/.release-refused.tmp.$$"
+  su_fail "$1; nothing copied"
+}
+# su_verify_release SRC GEN: only when su_enforcing. The keys are the ones already in bin, never the fetched ones. SRC holds the fetched files,
+# release-manifest and release-manifest.sig. Checks the signature, then the sha256 of every fetched file and the .files-gen against the manifest.
+su_verify_release() {
+  su_enforcing || return 0
+  command -v ssh-keygen >/dev/null 2>&1 || su_refuse "cannot check the release signature: ssh-keygen 8.2+ is missing"
+  [ -s "$1/release-manifest" ] && [ -s "$1/release-manifest.sig" ] || su_refuse "release signature did not check: the release is not signed"
+  if ! ssh-keygen -Y verify -f "$dir/bin/allowed_signers" -I mind-plugin-release -n mind-plugin-release -s "$1/release-manifest.sig" < "$1/release-manifest" >/dev/null 2>&1; then
+    if ssh-keygen -Y verify 2>&1 </dev/null | grep -qiE 'illegal option|unknown option|invalid option'; then su_refuse "cannot check the release signature: ssh-keygen 8.2+ is missing"; fi
+    su_refuse "release signature did not check"
+  fi
+  _mg=$(sed -n 's/^files-gen //p' "$1/release-manifest" | head -n 1)
+  _fl=; read -r _fl < "$1/.files-gen" || :
+  [ -n "$_mg" ] && [ "$_mg" = "$_fl" ] || su_refuse "release signature did not check: the manifest is for another release"
+  _ig=; read -r _ig _ < "$dir/bin/.plugin-gen" 2>/dev/null || :
+  case $_ig in ''|*[!0-9]*) ;; *) [ "$2" -ge "$_ig" ] || su_refuse "release signature did not check: the signed release is older than what is installed" ;; esac
+  for _f in $SU_FILES allowed_signers; do
+    [ -f "$1/$_f" ] || su_refuse "release signature did not check: $_f is missing from the release"
+    grep -qxF "$(su_sha < "$1/$_f")  $_f" "$1/release-manifest" || su_refuse "release signature did not check: $_f is not the signed file"
+  done
+  su_log "release signature ok"
+}
+
 su_release_install() {
   _v=$1; _sha=$2
   case $_v in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;; *) printf 'mind-checkin: self-update needs a version 1-9999\n' >&2; exit 2 ;; esac
@@ -785,6 +814,8 @@ su_release_install() {
   # Each file as its raw blob (git cat-file): no archive to unpack before the hash, no .gitattributes conversion, a symlink reads as its target text.
   su_run "$_cap" sh -c 'for f in $3 .files-gen; do git -C "$1" cat-file blob "origin/HEAD:plugins/mind-plugin/scripts/$f" > "$2/$f" || exit 1; done' _ "$SU_MKT_DIR" "$TMP/rel" "$SU_FILES"
   [ "$SU_RC" -eq 0 ] || su_fail "cannot read the release files from origin/HEAD ($SU_RC)"
+  # PN16: the signed manifest, its signature and the public keys; an unsigned release has none of them (a missing blob leaves no file).
+  su_run "$_cap" sh -c 'for f in release-manifest release-manifest.sig allowed_signers; do git -C "$1" cat-file blob "origin/HEAD:plugins/mind-plugin/scripts/$f" > "$2/$f" 2>/dev/null || rm -f "$2/$f"; done' _ "$SU_MKT_DIR" "$TMP/rel"
   _src=$TMP/rel
   _got=$(su_release "$_src")
   if [ "$_got" != "$_sha" ]; then su_log "the fetched files do not match the announced release (the mirror may lag); nothing copied"; exit 3; fi
@@ -793,6 +824,7 @@ su_release_install() {
   case $_fg in ''|*[!0-9]*) su_fail "the release has no .files-gen" ;; esac
   _gl=; read -r _gl < "$_src/.files-gen" || : # .files-gen is outside the hash: only digits and spaces go into .plugin-gen
   case $_gl in *[!0-9\ ]*) su_fail "the release's .files-gen is not numbers; nothing copied" ;; esac
+  su_verify_release "$_src" "$_fg" # PN16: before any fetched file is parsed or run
   for _f in mind-checkin mind-relay mind-launcher mind-checkin-hook.sh; do
     sh -n "$_src/$_f" 2>/dev/null || su_fail "$_f does not parse; nothing copied"
   done
@@ -812,7 +844,11 @@ su_release_install() {
   # shellcheck disable=SC2086
   if ! su_put "$_src" "" $SU_FILES; then su_back; su_fail "cannot install the files; put the previous ones back"; fi
   printf '%s\n' "$_gl" > "$dir/bin/.plugin-gen.tmp.$$" && mv -f "$dir/bin/.plugin-gen.tmp.$$" "$dir/bin/.plugin-gen" || { rm -f "$dir/bin/.plugin-gen.tmp.$$"; su_back; su_fail "cannot write .plugin-gen; put the previous files back"; }
-  rm -f "$dir/bin/.plugin-fail" "$dir/bin/.launcher-rolled-back" # a new release may be rolled back again
+  # PN16: the release's keys, for the next update to check against (a release's own keys never check itself).
+  if [ -f "$_src/allowed_signers" ]; then
+    cp "$_src/allowed_signers" "$dir/bin/allowed_signers.tmp.$$" && mv -f "$dir/bin/allowed_signers.tmp.$$" "$dir/bin/allowed_signers" || { rm -f "$dir/bin/allowed_signers.tmp.$$"; su_log "cannot write allowed_signers"; }
+  fi
+  rm -f "$dir/bin/.plugin-fail" "$dir/bin/.launcher-rolled-back" "$dir/bin/.release-refused" # a new release may be rolled back again
   lock_release
   su_log "installed release v$_v"
   exit 0
@@ -1816,6 +1852,10 @@ update_fix() {
 # the hooks run, never with the copy this script came from (a worktree's). With "brief" (the SessionStart hook) a fault is shown once per
 # Claude Code process: resume, clear and compact keep the socket key, which keys a stamp in stamps/.
 plugin_current_check() {
+  if [ -s "$dir/bin/.release-refused" ]; then
+    chk 12 '!!' plugin-current "Mind plugin current: the latest release's signature did not check, so it was not installed ($(head -n 1 "$dir/bin/.release-refused"))" "$(update_fix "Only a release signed by the Mind plugin's key installs; a newer signed release installs by itself")"
+    return 0
+  fi
   _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have _ < "$dir/bin/.plugin-gen" || :
   case $_have in ''|*[!0-9]*) chk 12 -- plugin-current "Mind plugin current: no plugin install here to compare"; return 0 ;; esac
   # The plugin's own Mind (MIND_URL; PP29: no default origin) decides when it is signed in and has told its gen: another Mind (a
