@@ -724,16 +724,16 @@ if [ -n "$_work" ]; then
       if [ -n "$pin_ok" ] && need_copy; then
         find "$bin" -maxdepth 1 -name '*.tmp.*' -mmin +1 -exec rm -f {} + 2>/dev/null # what a killed copy left
         ok=1
-        # PN16: the release keys self-update checks signed releases against; first, so the hook stays the last file copied; not part of .files-gen, a failed copy leaves the old keys.
-        if [ -f "$src/allowed_signers" ]; then
-          cp "$src/allowed_signers" "$bin/allowed_signers.tmp.$$" && mv -f "$bin/allowed_signers.tmp.$$" "$bin/allowed_signers" || rm -f "$bin/allowed_signers.tmp.$$"
-        fi
         for f in $FILES; do
           # Written to a temp name and moved over the old file: a running sh keeps reading the old one.
           if cp "$src/$f" "$bin/$f.tmp.$$" && chmod 755 "$bin/$f.tmp.$$" && mv -f "$bin/$f.tmp.$$" "$bin/$f"; then :; else rm -f "$bin/$f.tmp.$$"; ok=; break; fi
         done
+        # PN16: the release keys self-update checks signed releases against; after the five files (the hook is still the last of them), so a failed copy never leaves new keys beside old files; not part of .files-gen, a failed copy leaves the old keys.
+        if [ -n "$ok" ] && [ -f "$src/allowed_signers" ]; then
+          cp "$src/allowed_signers" "$bin/allowed_signers.tmp.$$" && mv -f "$bin/allowed_signers.tmp.$$" "$bin/allowed_signers" || rm -f "$bin/allowed_signers.tmp.$$"
+        fi
         if [ -n "$ok" ] && printf '%s\n' "$want" > "$bin/.plugin-gen.tmp.$$" && mv -f "$bin/.plugin-gen.tmp.$$" "$bin/.plugin-gen"; then
-          copied=1; rm -f "$bin/.plugin-fail"
+          copied=1; rm -f "$bin/.plugin-fail" "$bin/.release-refused" # a release that installs ends an earlier refusal
           [ "$PIN_MODE" != put ] || rm -f "$bin"/*.prev # the pinned files are back: no older copy to roll back to
         else
           rm -f "$bin/.plugin-gen.tmp.$$"; printf '%s\n' "$now" > "$bin/.plugin-fail"

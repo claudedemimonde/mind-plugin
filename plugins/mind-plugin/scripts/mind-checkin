@@ -831,7 +831,7 @@ su_release_install() {
   su_run 20 env -i PATH="$PATH" HOME="$HOME" sh "$_src/mind-launcher" --selfcheck
   [ "$SU_RC" -eq 0 ] && [ "$(head -n 1 "$TMP/su.out")" = "$_v" ] || su_fail "the new launcher failed its selfcheck; nothing copied"
   su_log "syntax and selfcheck ok"
-  if [ "$(su_release "$dir/bin")" = "$_sha" ]; then su_log "already installed"; exit 0; fi
+  if [ "$(su_release "$dir/bin")" = "$_sha" ]; then rm -f "$dir/bin/.release-refused"; su_log "already installed"; exit 0; fi
   su_lock || { su_log "the hook holds its lock; trying again soon"; exit 3; }
   _ig=; read -r _ig _ < "$dir/bin/.plugin-gen" 2>/dev/null || :
   case $_ig in ''|*[!0-9]*) ;; *) [ "$_fg" -ge "$_ig" ] || su_fail "the release is older than what is installed; nothing copied" ;; esac
@@ -1852,10 +1852,6 @@ update_fix() {
 # the hooks run, never with the copy this script came from (a worktree's). With "brief" (the SessionStart hook) a fault is shown once per
 # Claude Code process: resume, clear and compact keep the socket key, which keys a stamp in stamps/.
 plugin_current_check() {
-  if [ -s "$dir/bin/.release-refused" ]; then
-    chk 12 '!!' plugin-current "Mind plugin current: the latest release's signature did not check, so it was not installed ($(head -n 1 "$dir/bin/.release-refused"))" "$(update_fix "Only a release signed by the Mind plugin's key installs; a newer signed release installs by itself")"
-    return 0
-  fi
   _have=; [ ! -f "$dir/bin/.plugin-gen" ] || read -r _have _ < "$dir/bin/.plugin-gen" || :
   case $_have in ''|*[!0-9]*) chk 12 -- plugin-current "Mind plugin current: no plugin install here to compare"; return 0 ;; esac
   # The plugin's own Mind (MIND_URL; PP29: no default origin) decides when it is signed in and has told its gen: another Mind (a
@@ -1874,6 +1870,11 @@ plugin_current_check() {
   if [ "$_have" -ge "$_mg" ]; then chk 12 ok plugin-current "The Mind scripts here match the Mind's"; return 0; fi
   if [ $(( $(now) - _mg )) -le 86400 ]; then chk 12 ok plugin-current "The Mind's scripts changed less than a day ago, so there is no need to update yet"; return 0; fi
   if pin_read; then chk 12 ok plugin-current "pinned to $(printf '%s' "$PINR_SHA" | cut -c1-12); the Mind's scripts are newer (gen $_mg): move the pin in the repo's settings to update"; return 0; fi
+  # PN16: bin is behind the Mind's and the last release was refused: say why (a refusal bin has caught up with is not shown).
+  if [ -s "$dir/bin/.release-refused" ]; then
+    chk 12 '!!' plugin-current "Mind plugin current: the latest release's signature did not check, so it was not installed ($(head -n 1 "$dir/bin/.release-refused"))" "$(update_fix "Only a release signed by the Mind plugin's key installs; a newer signed release installs by itself")"
+    return 0
+  fi
   if [ "${1:-}" = brief ]; then
     _sk=; ! sock_key || _sk=$HK
     [ -n "$_sk" ] || _sk=$(session_id)
