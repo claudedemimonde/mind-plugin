@@ -7,7 +7,7 @@
 # (DESIGN.md "Build" BT10-BT17). POSIX sh and curl: no Node, no jq. Works on macOS sh, dash
 # and Git Bash.
 #
-#   mind-checkin setup [--url U] [--launcher|--no-launcher] [--start|--wait|--path-only]   MO4: one command for a new computer: PATH, sign-in, (Mac, --launcher) the launcher, doctor; safe to re-run;
+#   mind-checkin setup [--url U] [--launcher [--no-auto-add]|--no-launcher] [--start|--wait|--path-only]   MO4: one command for a new computer: PATH, sign-in, (Mac, --launcher) the launcher, doctor; safe to re-run;
 #                                              --start does the first half (prints the link and code), --wait the rest (exit 4, second sign-in needed, only on an older Mind that refuses the combined consent, MO5)
 #   mind-checkin install | uninstall         edit ~/.claude/settings.json (only when YOU run this)
 #   mind-checkin login  [--url ORIGIN] [--server NAME] [--checkin-only]
@@ -32,7 +32,7 @@
 #   mind-checkin token ORIGIN [launcher]     run by mind-relay (BT16) and mind-launcher (FS7): prints an access token, refreshing it when needed
 #   mind-checkin install --launcher [--url ORIGIN] [--no-auto-update]   Mac only (FS6-FS7): sign in for mind:launcher and start the launchd agent
 #                                              (LU12: --no-auto-update sets MIND_LAUNCHER_NO_UPDATE=1 in the agent, so the launcher never applies a U line)
-#   mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test   the repos a "Fix in a new session" press may use
+#   mind-checkin launcher add [owner/name] [path] | auto-add on|off | list | remove owner/name | test   the repos a "Fix in a new session" press may use
 #   mind-checkin login --launcher / logout --launcher / status   cover the launcher sign-in too
 #
 # Security rules, all load-bearing (BT11, BT13, BT15, BT16):
@@ -1740,6 +1740,8 @@ setup_header() {
 # PP19 check 3, server half: a token reply may carry "repos":"owner/a owner/b" (lower-case slugs, space separated). Keep the well-formed
 # ones, at most 200, one per line in the origin folder ($1/repos). No such field: the file stays as it is; an empty one empties it.
 save_repos() {
+  # PN11: once this Mind accepts polls without repos, never disclose them on a later refresh.
+  if [ "$(jstr private_poll)" = yes ]; then : > "$1/private-poll"; fi
   grep -Eq '"repos" *: *"' "$TMP/body" 2>/dev/null || return 0
   { jstr repos | tr ' ' '\n' | grep -E '^[a-z0-9._-]+/[a-z0-9._-]+$' | head -n 200; } > "$TMP/repos.new" 2>/dev/null || :
   if [ -n "${1:-}" ] && [ -d "$1" ]; then
@@ -2285,7 +2287,7 @@ launcher_add_locked() {
   [ "$(printf '%s' "$_got" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$_r" | tr 'A-Z' 'a-z')" ] || die "the origin of $_p is $_got, not $_r"
   mkdir -p "$dir" || die "cannot write to $dir"
   _f=$(repos_file)
-  { [ ! -f "$_f" ] || awk -F"$TAB" -v r="$_r" 'tolower($1) != tolower(r)' "$_f"; printf '%s\t%s\n' "$_r" "$_top"; } > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"
+  { [ ! -f "$_f" ] || awk -F"$TAB" -v r="$_r" 'tolower($1) != tolower(r)' "$_f"; printf '%s\t%s\n' "$_r" "$_top"; } > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f" || die "cannot write $_f"
   printf 'Added %s -> %s\n' "$_r" "$_top"
 }
 
@@ -2297,9 +2299,19 @@ launcher_repo_live() {
   case $_ep in /*) [ -d "$_ep" ] ;; *) return 1 ;; esac
 }
 
+# PN12: one preference for this computer. Without an explicit choice, follow the current pin.
+launcher_auto_enabled() {
+  if [ -e "$dir/launcher/auto-add" ]; then [ "$(rd "$dir/launcher/auto-add")" = on ]
+  else [ ! -f "$dir/bin/.pin" ]; fi
+}
+launcher_auto_set() {
+  mkdir -p "$dir/launcher" && wr "$dir/launcher/auto-add" "$1" || die "cannot save launcher auto-add"
+}
+
 # MO8: on a Mac with a launcher sign-in, register the main worktree of CWD ($1) when a launcher-signed-in Mind lists its git origin
 # and no live line for that repo exists yet. Local only (no network), reuses launcher_add, and never fails.
 launcher_auto_add() {
+  launcher_auto_enabled || return 0
   [ "$(uname -s 2>/dev/null)" = Darwin ] || return 0
   _want=; _wdir=
   if [ -n "${MIND_URL:-}" ]; then
@@ -2351,8 +2363,9 @@ launcher_auto_add() {
     trap cleanup EXIT
     launcher_lock || exit 0
     launcher_repo_live "$_r" && exit 0
-    launcher_add_locked "$_r" "$_main"
-  ) >/dev/null 2>&1 || :
+    launcher_add_locked "$_r" "$_main" >/dev/null || exit 0
+    printf "Added %s to the launcher's repos. Undo: %s/bin/mind-checkin launcher remove %s\nStop automatic additions: %s/bin/mind-checkin launcher auto-add off\n" "$_r" "$dir" "$_r" "$dir"
+  ) 2>/dev/null || :
   return 0
 }
 
@@ -2365,7 +2378,13 @@ cmd_launcher() {
       if [ -z "$_p" ]; then _p=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a checkout, or give a path"; fi
       if [ -z "$_r" ]; then _r=$(repo_of_url "$(git -C "$_p" remote get-url origin 2>/dev/null)"); [ -n "$_r" ] || die "give owner/name"; fi
       launcher_add "$_r" "$_p" ;;
-    auto-add) launcher_auto_add "${1:-.}" ;;
+    auto-add)
+      [ "$#" = 1 ] || die "usage: mind-checkin launcher auto-add on|off"
+      case $1 in
+        on|off) launcher_auto_set "$1"; printf 'Launcher auto-add: %s\n' "$1" ;;
+        /*|.|./*) launcher_auto_add "$1" ;; # SessionStart, including older shims
+        *) die "usage: mind-checkin launcher auto-add on|off" ;;
+      esac ;;
     list)
       if [ -s "$(repos_file)" ]; then cat "$(repos_file)"; else printf 'No repos yet. Add one: %s/bin/mind-checkin launcher add owner/name /path/to/checkout\n' "$dir"; fi ;;
     remove)
@@ -2377,7 +2396,7 @@ cmd_launcher() {
         awk -F"$TAB" -v r="$1" 'tolower($1) != tolower(r)' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)" ) || exit 1
       printf 'Removed %s\n' "$1" ;;
     test) launcher_test "$@" ;;
-    *) die "usage: mind-checkin launcher add [owner/name] [path] | list | remove owner/name | test [--mode bg|code-mode]" ;;
+    *) die "usage: mind-checkin launcher add [owner/name] [path] | auto-add on|off | list | remove owner/name | test [--mode bg|code-mode]" ;;
   esac
 }
 
@@ -2517,7 +2536,7 @@ launcher_agent() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update
     printf 'Warning: ~/.claude/settings.json sets defaultMode to bypassPermissions, so every session the launcher starts will run with no permission prompts.\n'
   fi
   # Seed the repo list with the checkout this runs in, when there is one (setup does this itself, MO4 step 4, with the main worktree).
-  if [ -z "$SETUP" ] && _top=$(git rev-parse --show-toplevel 2>/dev/null); then
+  if [ -z "$SETUP" ] && launcher_auto_enabled && _top=$(git rev-parse --show-toplevel 2>/dev/null); then
     _r=$(repo_of_url "$(git remote get-url origin 2>/dev/null)")
     if [ -n "$_r" ]; then ( launcher_add "$_r" "$_top" ) || :; fi
   fi
@@ -2706,7 +2725,8 @@ stp_launcher() {
   else stp_say '!!' "launcher agent" "not installed (see above; a sandboxed session cannot write ~/Library/LaunchAgents or run launchctl)"; stp_next "$(stp_cmd)"; return 0; fi
   # 4: the main worktree of this checkout, only when the Mind lists its origin and no line for that repo exists (MO8).
   _gc=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _gc=
-  if [ -z "$_gc" ] || [ "$(basename "$_gc")" != .git ]; then stp_say skipped "launcher repo" "this is not inside a git checkout; add one with: $dir/bin/mind-checkin launcher add owner/name /path"
+  if ! launcher_auto_enabled; then stp_say skipped "launcher repo" "auto-add is off"
+  elif [ -z "$_gc" ] || [ "$(basename "$_gc")" != .git ]; then stp_say skipped "launcher repo" "this is not inside a git checkout; add one with: $dir/bin/mind-checkin launcher add owner/name /path"
   else
     _main=$(dirname "$_gc")
     _r=$(repo_of_url "$(git -C "$_main" remote get-url origin 2>/dev/null)")
@@ -2754,11 +2774,12 @@ stp_doctor() {
   else printf '%s\n' "$_dr"; stp_say '!!' doctor "something needs a fix (listed above)"; stp_next "$dir/bin/mind-checkin doctor"; fi
 }
 cmd_setup() {
-  url=; server=; checkin_only=; launcher=; both=; _want_l=; _mode=all; STP_NOBOTH=; _path_only=
+  url=; server=; checkin_only=; launcher=; both=; _want_l=; _mode=all; STP_NOBOTH=; _no_auto_add=; _path_only=
   while [ $# -gt 0 ]; do
     case $1 in
       --url) [ $# -ge 2 ] || die "--url needs a value"; url=$2; shift 2 ;;
       --launcher) _want_l=1; shift ;;
+      --no-auto-add) _no_auto_add=1; shift ;;
       --no-launcher) _want_l=; shift ;;
       --start) [ "$_mode" = all ] || die "give --start or --wait, not both"; _mode=start; shift ;;
       --wait) [ "$_mode" = all ] || die "give --start or --wait, not both"; _mode=wait; shift ;;
@@ -2766,6 +2787,7 @@ cmd_setup() {
       *) die "unknown option $1" ;;
     esac
   done
+  [ -z "$_no_auto_add" ] || [ -n "$_want_l" ] || die "--no-auto-add goes with --launcher"
   _o=$(origin_of "${url:-${MIND_URL:-}}")
   if [ "$_mode" = wait ] && [ -z "$_o" ]; then
     # one pending sign-in is unambiguous
@@ -2788,6 +2810,7 @@ cmd_setup() {
   [ -x "$dir/bin/mind-checkin" ] || install_files
   [ -f "$dir/bin/.plugin-gen" ] || wr "$dir/bin/.plugin-gen" connect-line
   pin_record
+  [ -z "$_no_auto_add" ] || launcher_auto_set off
   _gen=; read -r _gen _ < "$dir/bin/.plugin-gen" 2>/dev/null || :
   if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] || { [ -n "$_gen" ] && [ "$_gen" != connect-line ]; } || plugin_installed || plugin_recorded; then SETUP_PLUGIN=1; fi
   if [ -n "$_want_l" ]; then
@@ -3325,5 +3348,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac

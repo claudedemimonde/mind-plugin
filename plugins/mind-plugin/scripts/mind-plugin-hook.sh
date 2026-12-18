@@ -18,7 +18,7 @@
 #     proof, read by `mind-checkin watch` and `doctor`, that the plugin's hooks run in this session. It copies nothing and denies
 #     `mind-checkin watch` from a subagent (a wake reaches only the top-level session).
 #   - `session-start` (startup, resume, clear, compact) stamps hook-at too, copies like `post`, then runs `mind-checkin doctor --brief` and prints
-#     {"systemMessage", "hookSpecificOutput":{"additionalContext"}} only when a check failed.
+#     {"systemMessage", "hookSpecificOutput":{"additionalContext"}} when a check failed. A new launcher repo also gets a one-time systemMessage (PN12).
 #   - `session-start` on macOS also writes the SJ4 session record (~/.config/mind/sessions/<session_id>), read by the launcher's focus line (SJ8), and registers the main worktree in launcher-repos when the launcher is signed in and the Mind lists the repo (MO8).
 #   - `mind-tool` (SJ1, PreToolUse on the Mind's tools that take `session`) keeps fd 3 and answers there with the tool input plus the real
 #     `session`; it exits before the copy step below and before the installed hook, and never fails a call.
@@ -765,9 +765,10 @@ if [ "$mode" = session-start ] && [ ! -e "$dir/.path-link" ] && [ -f "$bin/mind-
 fi
 
 if [ "$mode" = session-start ]; then
-  # Quiet when all is well. Otherwise one JSON object: systemMessage is shown to the person, additionalContext goes to the model (the model is
+  # Quiet when all is well and no repo was added. Otherwise one JSON object: systemMessage is shown to the person, additionalContext goes to the model (the model is
   # told what to do about a watch until the person has fixed it). The doctor's lines are escaped into one JSON string each.
   [ -f "$bin/mind-checkin" ] || exit 0
+  notice=
   # MO8: on a Mac where a launcher sign-in exists, register the session's main worktree when the Mind lists its git origin and no live line exists yet.
   if [ -n "$IS_DARWIN" ]; then
     _has_l=
@@ -780,11 +781,13 @@ BEGIN{RS="\001"} NR==1{s=$0}
 END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=unesc(strval(s,k));if(!BAD)print v}}' 2>/dev/null) || _scwd=
       fi
       [ -n "$_scwd" ] && [ -d "$_scwd" ] || _scwd=.
-      GIT_TERMINAL_PROMPT=0 MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" launcher auto-add "$_scwd" </dev/null >/dev/null 2>&1 3>&- || :
+      case $_scwd in /*|.) ;; *) _scwd=./$_scwd ;; esac
+      notice=$(GIT_TERMINAL_PROMPT=0 MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" launcher auto-add "$_scwd" </dev/null 2>/dev/null 3>&-) || notice=
     fi
   fi
-  report=$(MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" doctor --brief </dev/null 2>/dev/null) || exit 0
+  report=$(MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" doctor --brief </dev/null 2>/dev/null) || report=
   _jesc() { tr '\011\015' '  ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'; }
+  [ -z "$notice" ] || notice=$(printf '%s' "$notice" | _jesc)
   esc=$(printf '%s' "$report" | _jesc)
   _mcp="$(printf '%s' "$bin" | tr -d '"\\')/mind-checkin"
   fixhint="Run $_mcp doctor for the full list."
@@ -948,17 +951,22 @@ END{if(NR!=1)exit;load(s);if(!members(ws(1)))exit;k=find("cwd");if(k>0){BAD=0;v=
       sysmsg="$sysmsg\\nMind setup problem on this computer:\\n$oesc\\n$fixhint"
       [ -z "$ctx" ] || ctx="$ctx$_nl$_nl The Mind plugin also found these setup problems on this computer. Tell the person, briefly.$advice$_nl$oesc"
     fi
+    [ -z "$notice" ] || sysmsg="$notice\\n$sysmsg"
     if [ -z "$ctx" ]; then printf '{"systemMessage":"%s"}\n' "$sysmsg" >&3
     else printf '{"systemMessage":"%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$sysmsg" "$ctx" >&3; fi
     exit 0
   fi
-  [ -n "$report" ] || exit 0
+  if [ -z "$report" ]; then
+    [ -z "$notice" ] || printf '{"systemMessage":"%s"}\n' "$notice" >&3
+    exit 0
+  fi
   # MO3: no MIND_URL and this computer is not signed in to any Mind (check 1): the person gives the address to the setup skill. A line for the person only, nothing for the model to run.
   lead=
+  [ -z "$notice" ] || lead="$notice\\n"
   # Only when no Mind is signed in at all (no origins/*/refresh); a check-ins-only sign-in keeps the plain setup-problem text.
   _any=; for _rf in "$dir"/origins/*/refresh; do [ -s "$_rf" ] && _any=1; done
   if [ -z "${MIND_URL:-}" ] && [ -z "$_any" ] && printf '%s\n' "$report" | grep -Eq '^!! +1 '; then
-    lead="To connect this computer to a Mind, run /mind-plugin:setup <the Mind's address> (the Build page shows it).\\n"
+    lead="${lead}To connect this computer to a Mind, run /mind-plugin:setup <the Mind's address> (the Build page shows it).\\n"
   fi
   printf '{"systemMessage":"%sMind setup problem on this computer:\\n%s\\n%s","hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"The Mind plugin found setup problems on this computer. Tell the person, briefly.%s\\n%s"}}\n' "$lead" "$esc" "$fixhint" "$advice" "$esc" >&3
   exit 0

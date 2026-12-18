@@ -13,6 +13,7 @@ The user gives a task or goal. Your answer has exactly the parts below, in this 
 2. If it is not open, say its status in one line and stop. If it is a decision with options (kind `decide`), give the options and the recommendation, and stop: only the person picks.
 3. Otherwise run parts 1 to 3 below on it: do every step you can, then the person's steps.
 4. When every step is done and you checked it, close it with `complete_todo` (evidence: what proves it, links). If a step stays with the person, leave it open and say which step.
+5. To work through a whole queue of to-dos ("what should I do next?"), use `/todo` if it is installed: it ranks the items and runs this skill on each.
 
 ## 1. Check first, then do it yourself
 
@@ -26,6 +27,8 @@ Before you write any step:
    - a physical action (a cable, a button on a device, a phone);
    - a judgment call only they can make (then ask it as a question, with your recommendation).
 4. **Prepare their steps.** Fill in every value, put commands in one copy-paste block each, put the link in their hands. If a script can turn three of their steps into one, write the script, test it, and give them the one step.
+5. **Never make them wait on your work.** A step that takes you minutes (a build, a pool job, a deploy, a long check) goes to a background agent or a Mind job. Give them their steps now, and say what runs and when you will report it.
+6. **One trip per place.** If their steps, or other open to-dos of theirs, need them at the same place (the same PC, phone, site or settings page), put them together in one visit, in the order they will meet them there.
 
 ## 2. The answer the person reads
 
