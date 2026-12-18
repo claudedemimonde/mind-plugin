@@ -22,6 +22,7 @@
 #   mind-checkin self-update                 PU7: run by the hook, detached, at most once a minute: install a newer plugin copy's scripts, no restart
 #   mind-checkin self-update V SHA256        LU13: run by mind-launcher on the Mind's U line: fetch the plugin marketplace, check the five files against SHA256, install them (keeps .prev copies)
 #   mind-checkin self-update --rollback      LU14: put the .prev copies back
+#   mind-checkin release-verify DIR          PN17: run by the plugin's shim: check a cached plugin's signed release (the self-update check) before it is copied into bin
 #                                              PN3/PN4: all three do nothing (the last two exit 1) while bin/.pin exists
 #   mind-checkin pin | pin off               PN2: print the pin recorded in bin/.pin (a pinned Mind plugin keeps bin at exactly that commit); `off` removes it
 #   mind-checkin hello [on | off | none]            BS3: send the session title and a snippet of the first prompt (off: folder name only, none: no hello)
@@ -790,6 +791,16 @@ su_verify_release() {
     grep -qxF "$(su_sha < "$1/$_f")  $_f" "$1/release-manifest" || su_refuse "release signature did not check: $_f is not the signed file"
   done
   su_log "release signature ok"
+}
+
+# PN17: `mind-checkin release-verify DIR`: the plugin's session shim runs this (installed copy, installed keys) on a cached plugin's scripts folder DIR
+# before it copies it into bin. The same su_verify_release as self-update: exit 0 when bin/allowed_signers is empty or the release checks, else
+# bin/.release-refused is written and it exits 1. It touches nothing else.
+cmd_release_verify() {
+  [ $# -eq 1 ] && [ -d "$1" ] || { printf 'usage: mind-checkin release-verify DIR\n' >&2; exit 2; }
+  _fg=; read -r _fg _ < "$1/.files-gen" 2>/dev/null || :
+  case $_fg in ''|*[!0-9]*) su_enforcing && su_refuse "release signature did not check: the release has no .files-gen"; exit 0 ;; esac
+  su_verify_release "$1" "$_fg"
 }
 
 su_release_install() {
@@ -3370,6 +3381,7 @@ cmd=${1:-}
 case $cmd in
   send) cmd_send "$@"; exit 0 ;;
   hello-send) cmd_hello_send "$@"; exit 0 ;;
+  release-verify) cmd_release_verify "$@"; exit 0 ;;
   self-update) if [ $# -eq 0 ]; then cmd_self_update; exit 0; fi; cmd_self_update_args "$@" ;;
   hello) cmd_hello "$@" ;;
   pin) cmd_pin "$@"; exit 0 ;;
@@ -3389,5 +3401,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | release-verify DIR | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac

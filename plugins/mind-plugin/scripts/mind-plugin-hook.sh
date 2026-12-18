@@ -655,6 +655,38 @@ if pin_parse; then
 fi
 if [ -f "$bin/.pin" ] || [ -n "$PIN_SHA" ]; then pin_decide; fi
 
+# PN17 (slice F): when bin/allowed_signers holds a key, an unpinned shim installs a cached plugin only if its signed release checks. The check is
+# the one self-update runs (`release-verify` of the mind-checkin already in bin, never the cached copy's), with the keys already in bin.
+rel_enforcing() { [ -f "$bin/allowed_signers" ] && grep -qv '^[[:space:]]*\(#\|$\)' "$bin/allowed_signers" 2>/dev/null; }
+# rel_stage: copies the cached release into a private folder in bin (REL_DIR). The check and the copy both read that folder, so a cache that
+# changes after the check (a marketplace update, another writer) never puts unchecked files into bin. 1 when it cannot be made.
+rel_stage() {
+  REL_DIR="$bin/.release-stage.$$"
+  rm -rf "$REL_DIR"; mkdir "$REL_DIR" || { REL_DIR=; return 1; }
+  for _f in $FILES allowed_signers .files-gen release-manifest release-manifest.sig; do
+    [ ! -e "$src/$_f" ] || cp "$src/$_f" "$REL_DIR/$_f" || return 1
+  done
+}
+# rel_check: 0 when the staged release may be copied (csrc and want then name the staged folder and its gen); else 1 with bin/.release-refused written
+# (doctor check 12 shows it). A refusal under a minute old stands without a second check.
+rel_check() {
+  if [ -f "$bin/.release-refused" ] && [ -n "$(find "$bin/.release-refused" -mmin -1 2>/dev/null)" ]; then return 1; fi
+  find "$bin" -maxdepth 1 -name '.release-stage.*' -mmin +1 -exec rm -rf {} + 2>/dev/null # what a killed check left
+  if rel_stage; then
+    _xv=$(MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" release-verify "$REL_DIR" </dev/null 2>&1); _xc=$?
+    if [ "$_xc" -eq 0 ]; then
+      csrc=$REL_DIR; want=; read -r want < "$REL_DIR/.files-gen" || :; want=${want:-0 0 0}
+      return 0
+    fi
+    _xm=$(printf '%s\n' "$_xv" | sed -n 's/.* self-update: //p' | tail -n 1 | sed 's/; nothing copied$//')
+    [ -n "$_xm" ] || _xm="cannot check the release signature: the installed files cannot verify a release"
+  else
+    _xm="cannot check the release signature: the cached release could not be staged"
+  fi
+  printf '%s\n' "$_xm" > "$bin/.release-refused.tmp.$$" && mv -f "$bin/.release-refused.tmp.$$" "$bin/.release-refused" || rm -f "$bin/.release-refused.tmp.$$"
+  return 1
+}
+
 # need_copy: 0 when this plugin should install its files now.
 need_copy() {
   [ "$PIN_MODE" != no ] || return 1
@@ -721,16 +753,19 @@ if [ -n "$_work" ]; then
           printf '%s %s %s\n' "$PIN_M" "$PIN_SHA" "$PIN_CFG" > "$bin/.pin.tmp.$$" && mv -f "$bin/.pin.tmp.$$" "$bin/.pin" || rm -f "$bin/.pin.tmp.$$"
         fi
       fi
-      if [ -n "$pin_ok" ] && need_copy; then
+      rel_ok=1; csrc=$src; REL_DIR=
+      if [ -n "$pin_ok" ] && [ "$PIN_MODE" != put ] && need_copy && rel_enforcing; then rel_check || rel_ok=; fi # PN17; a pinned copy is checked against its commit instead
+      if [ -n "$pin_ok" ] && [ -n "$rel_ok" ] && need_copy; then
         find "$bin" -maxdepth 1 -name '*.tmp.*' -mmin +1 -exec rm -f {} + 2>/dev/null # what a killed copy left
         ok=1
         for f in $FILES; do
           # Written to a temp name and moved over the old file: a running sh keeps reading the old one.
-          if cp "$src/$f" "$bin/$f.tmp.$$" && chmod 755 "$bin/$f.tmp.$$" && mv -f "$bin/$f.tmp.$$" "$bin/$f"; then :; else rm -f "$bin/$f.tmp.$$"; ok=; break; fi
+          if cp "$csrc/$f" "$bin/$f.tmp.$$" && chmod 755 "$bin/$f.tmp.$$" && mv -f "$bin/$f.tmp.$$" "$bin/$f"; then :; else rm -f "$bin/$f.tmp.$$"; ok=; break; fi
         done
         # PN16: the release keys self-update checks signed releases against; after the five files (the hook is still the last of them), so a failed copy never leaves new keys beside old files; not part of .files-gen, a failed copy leaves the old keys.
-        if [ -n "$ok" ] && [ -f "$src/allowed_signers" ]; then
-          cp "$src/allowed_signers" "$bin/allowed_signers.tmp.$$" && mv -f "$bin/allowed_signers.tmp.$$" "$bin/allowed_signers" || rm -f "$bin/allowed_signers.tmp.$$"
+        # A failed key copy fails the whole copy (no .plugin-gen): new files beside old keys would refuse the release after a rotation.
+        if [ -n "$ok" ] && [ -f "$csrc/allowed_signers" ]; then
+          cp "$csrc/allowed_signers" "$bin/allowed_signers.tmp.$$" && mv -f "$bin/allowed_signers.tmp.$$" "$bin/allowed_signers" || { rm -f "$bin/allowed_signers.tmp.$$"; ok=; }
         fi
         if [ -n "$ok" ] && printf '%s\n' "$want" > "$bin/.plugin-gen.tmp.$$" && mv -f "$bin/.plugin-gen.tmp.$$" "$bin/.plugin-gen"; then
           copied=1; rm -f "$bin/.plugin-fail" "$bin/.release-refused" # a release that installs ends an earlier refusal
@@ -746,6 +781,7 @@ if [ -n "$_work" ]; then
       if [ -n "$copied" ] && [ -n "${MIND_URL:-}" ]; then
         MIND_CHECKIN_DIR="$dir" sh "$bin/mind-checkin" link --url "$MIND_URL" </dev/null 3>&-
       fi
+      [ -z "$REL_DIR" ] || rm -rf "$REL_DIR"
       rmdir "$lock" 2>/dev/null
     fi
   elif [ $((now - fail)) -ge 60 ]; then
