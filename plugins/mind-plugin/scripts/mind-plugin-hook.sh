@@ -180,7 +180,7 @@ function unesc(r,  o,p,c){o="";while((p=index(r,"\\"))>0){c=substr(r,p+1,1)
 # Wait backstop (owner request 2026-12-07): a session must never wait on a launch that did not start, and must hold one backstop watch
 # while it waits, so a missed or never-sent event cannot leave it waiting forever. POSIX sh + awk only (no jq, no python); it copies
 # nothing, exits before the installed hook, and never fails a call. The ledger is ${MIND_WAITS_DIR:-~/.claude/waits}/<session_id>.jsonl
-# (one JSON object a line; files untouched for 7 days are removed; a file over 600 lines keeps its last 300).
+# (one JSON object a line; files untouched for 7 days are removed; a file over 600 lines keeps its last 300 plus PR state).
 #   - `wait-post` (PostToolUse on Agent, Task, Bash and the Mind's request_work, request_test_run, request_experiment, watch, unwatch):
 #     a launch that failed (an `error` key, isError, a Mind request with no jobId; an Agent answer by its own top-level keys only) prints
 #     additionalContext "LAUNCH FAILED ... Do NOT wait on it" and records nothing. A launch with an id (a background Agent's agentId, a
@@ -275,11 +275,43 @@ function vok(  f,l,t,k,at,age,G,n,i,s0,e,ok,st,rs,O,OE,np,j){
     if(st!="blocked")return 0
     rs=jdec(rv("reason"));if(rv("reason")==""||substr(rv("reason"),1,1)!="\""||rs ~ /^[ \t\n\r]*$/)return 0}
   return 1}
-function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat){
+# Only emit validated GitHub coordinates. A PR URL counts only as a whole token on the last
+# output line of `gh pr create`. Pushed branches are resolved on their own, from the
+# "To <url>" and "src -> dst" lines of git push, never from a URL seen elsewhere.
+function recordprs(out,  a,line,n,i,T,L,nl,last,rp,br,seen,np,m){
+  if(cmd ~ /(^|[;&|\n])[ \t]*gh[ \t]+pr[ \t]+create([ \t\n;&|]|$)/){
+    nl=split(out,L,"\n");last=""
+    for(i=nl;i>=1;i--)if(L[i] !~ /^[ \t\r]*$/){last=L[i];break}
+    n=split(last,T,/[ \t\r]+/)
+    for(i=1;i<=n;i++)if(T[i] ~ /^https:\/\/github\.com\/[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/){
+      split(tolower(T[i]),a,"/")
+      printf "L {\"at\":%.0f,\"type\":\"pr\",\"repo\":\"%s/%s\",\"number\":%s}\n",NOW,a[4],a[5],a[7]}}
+  if(cmd !~ /(^|[;&|\n])[ \t]*git[ \t]+push([ \t\n;&|]|$)/)return
+  nl=split(out,L,"\n");rp="";np=0
+  for(i=1;i<=nl;i++){line=L[i];sub(/\r$/,"",line)
+    if(line ~ /^To /){rp=""
+      if(match(line,/github\.com[:\/][A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+/)){
+        m=substr(line,RSTART+11,RLENGTH-11);sub(/\.git$/,"",m);rp=tolower(m)}
+      continue}
+    if(rp==""||line !~ /^ [ +*=-] /||line ~ /\[new tag\]/)continue
+    if(!match(line,/ -> [^ \t]+/))continue
+    br=substr(line,RSTART+4,RLENGTH-4);sub(/^refs\/heads\//,"",br)
+    if(br !~ /^[A-Za-z0-9_.\/+-]+$/||br ~ /^-/||br ~ /\.\./)continue
+    if((rp " " br) in seen||np>=10)continue
+    seen[rp " " br]=1;np++;print "P " rp " " br}}
+function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat,repo,num,key,prs,asked){
   if(ev!=""&&ev!="Stop")exit
   if(rv("stop_hook_active")=="true"||sa!=""||sid=="")exit
   f=ENVIRON["WAITS"] "/" sid ".jsonl";n=0;RS="\n"
-  while((getline l < f)>0){at=lnum(l,"at");if(at<NOW-604800)continue;ty=lstr(l,"type");w=lstr(l,"wid")
+  while((getline l < f)>0){ty=lstr(l,"type")
+    if(ty=="pr"||ty=="prnudged"){
+      repo=lstr(l,"repo");num=lnum(l,"number")
+      if(repo !~ /^[a-z0-9_-]+\/[a-z0-9_.-]+$/||num<1||num>2147483647)continue
+      key=repo " " sprintf("%.0f",num)
+      if(ty=="pr")prs[key]=1;else asked[key]=1
+      continue}
+    at=lnum(l,"at");if(at<NOW-604800)continue
+    w=lstr(l,"wid")
     if(ty=="capacity"){if(at>=cat){cat=at;cfree=lnum(l,"free")}}
     else if(ty=="queued"){if(at>qat)qat=at;if(at>bat)bat=at}
     else if(ty=="fill"){if(at>fat)fat=at}
@@ -294,6 +326,8 @@ function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,ca
     else if(ty=="cron")cron=1
     else if(ty=="nudged")n=0}
   close(f)
+  for(key in prs)if(!(key in asked))print "Q " key
+  if(!ENVIRON["SIGNED_IN"])exit
   for(w in BU)if(BU[w]>NOW&&BL[w]&&KR[w])lead=1
   if(lead){
     # FF5 (NB, owner 2026-12-09): a lead on watch ticks reads get_build_capacity and, with free PCs, queues work or writes a FILL: line.
@@ -329,12 +363,12 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
   rec=(sid!=""&&sa=="");if(rec)print "S " sid
   if(ENVIRON["MODE"]=="wait-stop")stop()
   if(ev!=""&&ev!="PostToolUse")exit
-  t=jdec(rv("tool_name"));ti=rv("tool_input");tr=rv("tool_response")
+  cwd=jdec(rv("cwd"));t=jdec(rv("tool_name"));ti=rv("tool_input");tr=rv("tool_response")
   if(substr(tr,1,1)=="\""){x=jdec(tr);if(x ~ /^[ \t\n\r]*[{[]/)tr=x}
   err=0;status="";so=""
   if(substr(tr,1,1)=="{"){ld(tr);if(members(1)){x=rv("error");if(x!=""&&x!="null"&&x!="false"&&x!="\"\"")err=1
       x=rv("isError");if(x=="")x=rv("is_error");if(x=="true")err=1
-      status=jdec(rv("status"));so=jdec(rv("stdout"))}}
+      status=jdec(rv("status"));so=jdec(rv("stdout"));se=jdec(rv("stderr"))}}
   if(tr ~ /"is_?[Ee]rror" *: *true/)err=1
   desc="";cmd="";rib="";wu="";wk="";wt="";wwid=""
   if(substr(ti,1,1)=="{"){ld(ti);if(members(1)){desc=jdec(rv("description"));if(desc=="")desc=jdec(rv("benefit"));if(desc=="")desc=jdec(rv("text"))
@@ -377,6 +411,8 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
   if(t==P "unwatch"){if(rec&&!err&&wwid ~ /^[A-Za-z0-9_-]+$/&&length(wwid)<=64)rec1("unwatch",wwid);exit}
   if(t==cr "CronCreate"){if(rec&&!err)rec1("cron","");exit}
   if(t!="Bash"||!rec)exit
+  if(!err&&cmd ~ /(^|[;&|\n])[ \t]*(gh[ \t]+pr[ \t]+create|git[ \t]+push)([ \t\n;&|]|$)/)
+    recordprs(substr(tr,1,1)=="\"" ? jdec(tr) : so "\n" se)
   c=cmd;gsub(/["\047\\]/,"",c);gsub(/[\t\n\r]/," ",c)
   if(match(c,/mind-checkin[A-Za-z0-9_.\/~-]*[ ]+watch([^A-Za-z0-9_-]|$)/)){
     rest=substr(c,RSTART+RLENGTH);if(match(rest,/[;&|)<>`]/))rest=substr(rest,1,RSTART-1)
@@ -400,36 +436,93 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     while(match(x,/watch [A-Za-z0-9_-]+: open/)){w=substr(x,RSTART+6,RLENGTH-12);x=substr(x,RSTART+RLENGTH);if(length(w)<=64)bs(w,NOW+7200,1,"open, from mind-checkin watches",0);if(++k>=20)break}
     exit}
 }'
+# C4: one aliased query covers the exact PRs, even across repositories.
+# gh formats its own output with --template. Never act on partial data from a failed call.
+check_prs() {
+  _query=$(printf '%s\n' "$_w" | awk '/^Q /{
+    split($2,r,"/")
+    printf "p%d:repository(owner:\"%s\",name:\"%s\"){pullRequest(number:%s){repository{nameWithOwner} number state isDraft autoMergeRequest{enabledAt} mergeable labels(first:100){nodes{name}}}} ",NR,r[1],r[2],$3
+  }')
+  [ -n "$_query" ] || return
+  _rows=$(GH_PROMPT_DISABLED=1 gh api graphql -f "query=query { $_query }" --template '{{range $k, $v := .data}}{{with $v.pullRequest}}{{.repository.nameWithOwner}}{{"\t"}}{{.number}}{{"\t"}}{{.state}}{{"\t"}}{{.isDraft}}{{"\t"}}{{if .autoMergeRequest}}true{{else}}false{{end}}{{"\t"}}{{.mergeable}}{{"\t"}}{{range .labels.nodes}}{{.name}}{{"\u0001"}}{{end}}{{"\n"}}{{end}}{{end}}' </dev/null) || return
+  # Only a handoff naming this session's id (or its Claude-Session URL) counts; if none does, there is no handoff.
+  _latest=
+  if [ -n "$_sid" ]; then
+    for _file in "${MIND_HANDOFF_DIR:-$HOME/.claude/handoffs}"/*; do
+      [ -f "$_file" ] && grep -F -q -- "$_sid" "$_file" 2>/dev/null || continue
+      if [ -z "$_latest" ] || [ "$_file" -nt "$_latest" ]; then _latest=$_file; fi
+    done
+  fi
+  printf '%s\n' "$_w" "$_rows" | LC_ALL=C NOW=$now HANDOFF=$_latest awk -F '\t' '
+    BEGIN{f=ENVIRON["HANDOFF"]
+      if(f!=""){while((getline line < f)>0)while(match(line,/#[0-9]+/)){
+        named[substr(line,RSTART,RLENGTH)]=1;line=substr(line,RSTART+RLENGTH)}
+        close(f)}}
+    function held(l,  n,i,t){n=split(tolower(l),t,"\001");for(i=1;i<=n;i++)if(t[i]=="parked"||t[i]=="do-not-merge"||t[i]=="hold")return 1;return 0}
+    /^Q /{split($0,a," ");wanted[a[2],a[3]]=1;next}
+    NF==7 && $3=="OPEN" && $4=="false" && ($5=="false"||$6=="CONFLICTING"){
+      repo=tolower($1)
+      if(!wanted[repo,$2]||named["#" $2]||held($7))next
+      delete wanted[repo,$2]
+      names=names " " repo "#" $2
+      printf "L {\"at\":%s,\"type\":\"prnudged\",\"repo\":\"%s\",\"number\":%s}\n",ENVIRON["NOW"],repo,$2}
+    END{if(names!="")print "B Review" names " before stopping. Resolve any conflicts and turn on auto-merge, or name each PR by number (#n) in the newest handoff."}'
+}
 if [ "$mode" = wait-post ] || [ "$mode" = wait-stop ]; then
   waits=${MIND_WAITS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/waits}
   input=$(head -c 2097153) || exit 0
-  # Bash: only a mind-checkin command matters, so every other command skips the scan (no fork before this line).
+  # Bash: only mind-checkin, PR creation and pushes matter, so every other command skips the scan (no fork before this line).
   if [ "$mode" = wait-post ]; then
-    case $input in *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) case $input in *mind-checkin*) ;; *) exit 0 ;; esac ;; esac
+    case $input in *'"tool_name":"Bash"'*|*'"tool_name": "Bash"'*) case $input in *mind-checkin*|*gh*pr*create*|*git*push*) ;; *) exit 0 ;; esac ;; esac
   else
-    # Stop: not signed in to any Mind (no origins/*/refresh, as mind-checkin's signed_in_origins), so no watch can be set or wake
-    # this session: asking for one would be a block the model cannot clear.
+    # Only the watch and fill checks require a Mind sign-in.
     _si=; for _od in "$dir"/origins/*/; do [ -s "$_od/refresh" ] && _si=1; done
-    [ -n "$_si" ] || exit 0
   fi
   [ "$(printf '%s' "$input" | wc -c)" -le 2097152 ] || exit 0 # over 2 MB: no launch or watch answer is that big
   now=$(date +%s); case $now in ''|*[!0-9]*) exit 0 ;; esac
   # The command the Stop reason names: the installed mind-checkin (single-quoted, so a home folder with a space still works), else the bare name.
   _mc="'$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"; [ -f "$bin/mind-checkin" ] && _mc="sh '$(printf '%s' "$bin/mind-checkin" | tr -d "\"\\\\'")'"
-  _w=$(printf '%s' "$input" | NOW=$now WAITS=$waits VERDICT=${MIND_FILL_VERDICT-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/lead-tick/fill-verdict.json} MODE=$mode MC=$_mc LC_ALL=C awk "$_lib$_wlib" 2>/dev/null) || _w=
+  _w=$(printf '%s' "$input" | NOW=$now SIGNED_IN=${_si:-} WAITS=$waits VERDICT=${MIND_FILL_VERDICT-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/lead-tick/fill-verdict.json} MODE=$mode MC=$_mc LC_ALL=C awk "$_lib$_wlib" 2>/dev/null) || _w=
   [ -n "$_w" ] || exit 0
   _sid=$(printf '%s\n' "$_w" | sed -n 's/^S //p' | head -n 1)
   case $_sid in ''|*[!A-Za-z0-9_-]*) _sid= ;; esac
+  _nl='
+'
+  case $_w in
+    *"${_nl}P "*)
+      _pr=$(printf '%s\n' "$_w" | sed -n 's/^P //p' | while read -r _repo _branch; do
+        [ -n "$_repo" ] && [ -n "$_branch" ] || continue
+        _url=$(GH_PROMPT_DISABLED=1 gh pr view "$_branch" --repo "$_repo" --json url --template '{{.url}}' </dev/null 2>/dev/null) || continue
+        printf '%s\n' "$_url" | LC_ALL=C awk -F/ -v now="$now" '
+          /^https:\/\/github\.com\/[A-Za-z0-9_-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9][0-9]*$/{
+            printf "L {\"at\":%s,\"type\":\"pr\",\"repo\":\"%s/%s\",\"number\":%s}\n",now,tolower($4),tolower($5),$7}'
+      done)
+      _w="$_w
+$_pr" ;;
+    *"${_nl}Q "*) _w="$_w
+$(check_prs)" ;;
+  esac
   if [ -n "$_sid" ] && printf '%s\n' "$_w" | grep -q '^L ' && mkdir -p "$waits" 2>/dev/null; then
     _f="$waits/$_sid.jsonl"
     printf '%s\n' "$_w" | sed -n 's/^L //p' >> "$_f"
     _n=$(wc -l < "$_f" 2>/dev/null | tr -d ' '); case $_n in ''|*[!0-9]*) _n=0 ;; esac
-    if [ "$_n" -gt 600 ]; then tail -n 300 "$_f" > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"; rm -f "$_f.tmp.$$"; fi
+    if [ "$_n" -gt 600 ]; then
+      # Keep one entry per PR for the lifetime of this session, including
+      # reminders older than the rolling window of watch events.
+      awk -v cutoff="$((_n - 300))" '
+        /"type":"pr(nudged)?"/{
+          key=substr($0,index($0,"\"repo\":"))
+          if(!(key in pr)||/"type":"prnudged"/)pr[key]=$0
+          next}
+        NR>cutoff{print}
+        END{for(key in pr)print pr[key]}' "$_f" > "$_f.tmp.$$" && mv -f "$_f.tmp.$$" "$_f"
+      rm -f "$_f.tmp.$$"
+    fi
     find "$waits" -type f -name '*.jsonl' -mtime +7 -exec rm -f {} + 2>/dev/null
   fi
   _c=$(printf '%s\n' "$_w" | sed -n 's/^C //p' | head -n 1)
   [ -z "$_c" ] || printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"%s"}}\n' "$_c" >&3
-  _b=$(printf '%s\n' "$_w" | sed -n 's/^B //p' | head -n 1)
+  _b=$(printf '%s\n' "$_w" | awk '/^B /{printf "%s%s",sep,substr($0,3);sep=" "}')
   [ -z "$_b" ] || printf '{"decision":"block","reason":"%s"}\n' "$_b" >&3
   exit 0
 fi
