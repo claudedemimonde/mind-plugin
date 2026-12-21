@@ -46,6 +46,10 @@ the house rules and says when something new has been added.
 - **Ask the owner:**
   Never stop work to ask. Pick your recommended option, do it, and report what you did and how to undo it; size does not matter. Follow Brief rulings and Fixed constraints. Ask only for: changes live players see (production places, live Configs, publishing), spending money, accounts and access (keys, sign-ins, permissions, repo settings), deleting data or anything else that cannot be undone, another session's or person's running work, and legal matters. Work only a person's hands can do (a physical device) is a to-do. When you ask, keep working on everything else.
   A question you do ask goes to the Mind, with impact. Name your goal's task.
+  **Never ask for something already done** (owner 2026-12-21): before you ask a person to accept, reject or approve a PRD criterion or
+  proposal, call `get_spec` again in that same turn. If the proposal is no longer open (`openProposals` 0, or the criterion's
+  `current.proposalId` is it), or the criterion's `approved.v` equals `current.v` and `waitingOn` is empty, do not ask: say it is
+  done (and when). The same for any item: re-read its state (get_job, gh pr view, list_decisions) right before asking.
   `raise_decision` puts one question with options in front of the person who owns the call. Use
   plain words and short sentences, name the options, and say what you recommend. Always pass `impact`: `blocked`
   (you have nothing else to do; then `report` blocked), `slowed` (you
