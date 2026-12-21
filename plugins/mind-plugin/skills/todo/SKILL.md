@@ -55,7 +55,7 @@ Show the queue in at most 8 lines, then the pick:
 Run the `steps` skill on it (`/steps D-NNNN`, part 0 of that skill), with these additions:
 - **Find out what is really left.** Re-read the live state. The item text can be days old.
 - **Agent work goes to agents.** A code change, a pool job, a deploy, a check: send it to a background agent or `request_work` and keep going. Do not make the user wait on it. Say what runs and how you will report it.
-- **`decide` items:** show the options, your recommendation and why, in at most 6 lines. Use `attach_decision_writeup` if a longer case helps. When the user picks, record it with `decide_item`, quoting their words in `ownerSaid`, then do what the pick says.
+- **`decide` items:** show the options, your recommendation and why, in at most 6 lines. Use `attach_decision_writeup` if a longer case helps. When the user picks, record it with `decide_item`, quoting their words in `ownerSaid`, then do what the pick says. If they have turned on "rule my decisions on their own judgment" (Settings → Your agents) you may rule a Mind-raised item yourself: `decide_item` with `optionId`, `rationale`, 1-5 HTTPS `links` as evidence, and `whyNotRecommended` when you pick something other than the recommended option. Never for money, access, live players, anything irreversible, legal, or others' work; a 403 `agents-may-not-judge` means ask them.
 - **Not theirs to do:** if it really needs someone else (Leon's account, Ryder's PC), say who in one line and move on. Offer to hand it to them.
 - **The user's own steps** follow the /steps format: Where / Do / You should see / If not, every value filled in, deep links.
 
