@@ -3036,6 +3036,12 @@ watch_refused() { # HTTP code of a refused call
     401|403) die "the server refused the sign-in (HTTP $1). A check-in-only sign-in cannot set watches: $(relogin_words Run)" ;;
     404) die "the server does not know this watch (HTTP 404). An older Mind has no watches" ;;
     429) die "too many watches (HTTP 429). Remove some with: $dir/bin/mind-checkin unwatch <id>" ;;
+    409) if grep -q '"code" *: *"WATCH_LIMIT"' "$TMP/body" 2>/dev/null; then
+           # The server's own words, plain text: JSON escapes and control characters dropped, at most 200 characters.
+           _wm=$(sed -n -E 's/.*"message" *: *"(([^"\\]|\\.)*)".*/\1/p' "$TMP/body" | head -n 1 | sed -e 's/\\u[0-9A-Fa-f]\{4\}/ /g' -e 's/\\\(.\)/\1/g' | tr -d '\000-\037\177' | cut -c1-200)
+           die "${_wm:-too many watches}. No watch was set. List them with: $dir/bin/mind-checkin watches (this session) or the list_watches tool; remove one with: $dir/bin/mind-checkin unwatch <id> [--force]"
+         fi
+         die "the server said no (HTTP 409)" ;;
     000) die "the Mind could not be reached (no answer)" ;;
     *) die "the server said no (HTTP $1)" ;;
   esac
