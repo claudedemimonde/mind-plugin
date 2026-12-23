@@ -103,7 +103,9 @@ sj_record() {
     case $_tty in ttys[0-9]*) case ${_tty#ttys} in *[!0-9]*) _tty= ;; esac ;; *) _tty= ;; esac
     [ ${#_tty} -le 12 ] || _tty=
   fi
-  case ${TERM_PROGRAM:-} in iTerm.app) _app=iterm ;; Apple_Terminal) _app=apple ;; vscode) _app=vscode ;; *) _app=other ;; esac
+  case ${TERM_PROGRAM:-} in iTerm.app) _app=iterm ;; Apple_Terminal) _app=apple ;; vscode) _app=vscode ;; ghostty) _app=ghostty ;; *) _app=other ;; esac
+  # GL36: inside tmux TERM_PROGRAM says tmux; the app the tmux server was started from is still in __CFBundleIdentifier.
+  [ "$_app" != other ] || [ -z "${TMUX:-}" ] || [ "${__CFBundleIdentifier:-}" != com.mitchellh.ghostty ] || _app=ghostty
   _iterm=${ITERM_SESSION_ID#*:}
   case ${ITERM_SESSION_ID:-} in *:*) sj_uuid_ok "$_iterm" || _iterm= ;; *) _iterm= ;; esac
   _pane=${TMUX_PANE:-}

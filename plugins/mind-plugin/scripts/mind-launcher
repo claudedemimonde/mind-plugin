@@ -78,7 +78,8 @@ NL='
 # v19: PN11/12 private polls and launcher auto-add preference.
 # v20: PN16 signed releases (self-update checks release-manifest.sig against the keys already in bin).
 # v21: PT104 build prompt: criteria of a linked PRD (mustMeet) are binding, proved with forSpec, and a job's why names this PRD.
-LAUNCHER_V=21
+# v22: GL36 a Ghostty session's terminal is focused by its tty, and resumed in a new Ghostty window.
+LAUNCHER_V=22
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
@@ -771,6 +772,22 @@ end repeat
 end tell
 return "none"
 end run'
+# GL36: a Ghostty terminal is found by its tty (/dev/ttysNNN or the bare name). An older Ghostty has no tty property and errors (focus_decide).
+OSA_GHOSTTY_FOCUS='on run argv
+if application "Ghostty" is not running then return "none"
+set wantedPath to item 1 of argv
+set wantedName to item 2 of argv
+tell application "Ghostty"
+repeat with t in terminals
+if (tty of t) is wantedPath or (tty of t) is wantedName then
+focus t
+activate
+return "ok"
+end if
+end repeat
+end tell
+return "none"
+end run'
 OSA_ITERM_RESUME='on run argv
 set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --settings " & quoted form of (item 3 of argv) & " --resume " & quoted form of (item 2 of argv)
 tell application "iTerm"
@@ -785,6 +802,17 @@ set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --settings "
 tell application "Terminal"
 activate
 do script theCmd
+end tell
+return "ok"
+end run'
+# GL36: the command is typed into the new window's shell (initial input), so claude is found on the same PATH as in any other window.
+OSA_GHOSTTY_RESUME='on run argv
+set theCmd to "cd " & quoted form of (item 1 of argv) & " && claude --settings " & quoted form of (item 3 of argv) & " --resume " & quoted form of (item 2 of argv)
+tell application "Ghostty"
+set cfg to new surface configuration
+set initial input of cfg to theCmd & linefeed
+new window with configuration cfg
+activate
 end tell
 return "ok"
 end run'
@@ -856,7 +884,7 @@ rec_read() {
       pid) case $_v in ''|*[!0-9]*) ;; *) [ ${#_v} -le 10 ] && R_pid=$_v ;; esac ;;
       start) case $_v in ''|*[!A-Za-z0-9': ']*) ;; *) [ ${#_v} -le 40 ] && R_start=$_v ;; esac ;;
       tty) case $_v in ttys[0-9]*) case ${_v#ttys} in *[!0-9]*) ;; *) [ ${#_v} -le 12 ] && R_tty=$_v ;; esac ;; esac ;;
-      app) case $_v in iterm|apple|vscode|other) R_app=$_v ;; esac ;;
+      app) case $_v in iterm|apple|vscode|ghostty|other) R_app=$_v ;; esac ;;
       iterm) case $_v in ????????-????-????-????-????????????) case $_v in *[!0-9A-Fa-f-]*) ;; *) R_iterm=$_v ;; esac ;; esac ;;
       tmux) case $_v in %[0-9]*) case ${_v#%} in *[!0-9]*) ;; *) [ ${#_v} -le 12 ] && R_tmux=$_v ;; esac ;; esac ;;
     esac
@@ -885,7 +913,7 @@ liveness() {
 
 # front_app: bring the record's app to the front (open -a). A failure here is ignored: the pane was already selected.
 front_app() {
-  case $R_app in iterm) _an=iTerm ;; apple) _an=Terminal ;; vscode) _an="Visual Studio Code" ;; *) return 0 ;; esac
+  case $R_app in iterm) _an=iTerm ;; apple) _an=Terminal ;; vscode) _an="Visual Studio Code" ;; ghostty) _an=Ghostty ;; *) return 0 ;; esac
   run_limited open -a "$_an"
 }
 
@@ -906,7 +934,8 @@ focus_decide() {
       [ -n "$2" ] || { FOUTCOME=ended; return 0; } # review H2: never resume on the first press
       if [ -z "$R_cwd" ] || [ ! -d "$R_cwd" ]; then FOUTCOME=folder-gone; return 0; fi
       launch_settings || { FOUTCOME=failed; return 0; }
-      if [ "$R_app" = iterm ]; then osa "$OSA_ITERM_RESUME" "$R_cwd" "$1" "$SETTINGS"; else osa "$OSA_TERM_RESUME" "$R_cwd" "$1" "$SETTINGS"; fi
+      case $R_app in iterm) _resume=$OSA_ITERM_RESUME ;; ghostty) _resume=$OSA_GHOSTTY_RESUME ;; *) _resume=$OSA_TERM_RESUME ;; esac
+      osa "$_resume" "$R_cwd" "$1" "$SETTINGS"
       osa_outcome resumed
       return 0 ;;
   esac
@@ -928,6 +957,10 @@ focus_decide() {
       osa "$OSA_ITERM_FOCUS" "$R_iterm"; osa_outcome focused ;;
     apple)
       osa "$OSA_TERM_FOCUS" "/dev/$R_tty"; osa_outcome focused ;;
+    ghostty)
+      # GL36: no match, or any script error but -1743, brings Ghostty forward and answers unknown.
+      osa "$OSA_GHOSTTY_FOCUS" "/dev/$R_tty" "$R_tty"; osa_outcome focused
+      case $FOUTCOME in unknown|failed) front_app; FOUTCOME=unknown ;; esac ;;
     vscode)
       run_limited open -a "Visual Studio Code"
       if [ "$FRC" -eq 0 ]; then FOUTCOME=focused; else FOUTCOME=failed; fi ;;
