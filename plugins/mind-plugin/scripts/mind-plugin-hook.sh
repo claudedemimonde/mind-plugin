@@ -197,14 +197,15 @@ function unesc(r,  o,p,c){o="";while((p=index(r,"\\"))>0){c=substr(r,p+1,1)
 #     repeating backstop: {"decision":"block"} once, naming the installed mind-checkin, and the
 #     ask is recorded so the same launches are never asked about again. stop_hook_active, a hook_event_name other than Stop (SubagentStop),
 #     or an agent_id: nothing.
-#   - FF5 fill gate (owner 2026-12-09, on by default; DESIGN.md FF5): `wait-post` also records get_build_capacity (type capacity, its freeJobSlots; else slotsTotal - slotsBusy;
-#     else the sum of its buildCapacity numbers: that is only the caller's own next jobs, never the fleet's free slots) and add_backlog (type queued); request_work/request_test_run/request_experiment launches count as queued.
-#     `wait-stop` on a lead (a live repeating watch, and a get_build_capacity read or an add_backlog in the ledger; a request_* launch
-#     alone is not a lead) blocks (once per 25 min) when it has not read
-#     get_build_capacity in 45 min, or the last read showed free slots and nothing was queued since and the last message has no line
-#     starting "FILL: " (a FILL line is recorded as type fill). A fresh (under 70 min) lead-tick verdict file
-#     (${MIND_FILL_VERDICT:-~/.claude/lead-tick/fill-verdict.json}) also passes it, when every entry of its "goals" is "fed", or "blocked" with a
-#     non-empty "reason"; a missing, stale, malformed or otherwise-failing file changes nothing.
+#   - FF5 fill gate (owner 2026-12-09, rule of 2026-12-23; on by default; DESIGN.md FF5): `wait-post` also records get_build_capacity (type capacity: free = its freeJobSlots, else
+#     slotsTotal - slotsBusy, else the sum of its buildCapacity numbers, which is only the caller's own next jobs; plus takeable = takeableSlots and ready =
+#     poolShares.you.queuedStartable when the reply has both) and add_backlog (type queued); request_work/request_test_run/request_experiment launches count as queued.
+#     `wait-stop` on a lead (a live repeating watch, and a get_build_capacity read or an add_backlog in the ledger; a request_* launch alone is not a lead) blocks,
+#     at most once per 25 min: with no read in the last 60 min (asked at most once per 60 min); else when takeable >= 2 and ready plus the jobs queued after that
+#     read is lower than takeable; a read without those two numbers (old server): when free > 0 and nothing was queued since. A FILL line (a last message line
+#     starting "FILL: " or "**FILL: ", recorded as type fill, also on a stop_hook_active turn) holds for 60 min against the last two. A fresh (under 70 min)
+#     lead-tick verdict file (${MIND_FILL_VERDICT:-~/.claude/lead-tick/fill-verdict.json}) also passes it, when every entry of its "goals" is "fed", or "blocked"
+#     with a non-empty "reason"; a missing, stale, malformed or otherwise-failing file changes nothing.
 _wlib='
 function ld(s){CUR=s;return load(s)}
 function rv(key,  k){k=find(key);if(k<=0)return "";return substr(CUR,MS[k],ME[k]-MS[k]+1)}
@@ -301,10 +302,14 @@ function recordprs(out,  a,line,n,i,T,L,nl,last,rp,br,seen,np,m){
     if(br !~ /^[A-Za-z0-9_.\/+-]+$/||br ~ /^-/||br ~ /\.\./)continue
     if((rp " " br) in seen||np>=10)continue
     seen[rp " " br]=1;np++;print "P " rp " " br}}
-function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,qat,fat,fn,lead,lam,curfill,tl,why,bat,repo,num,key,prs,asked){
+function fillsaid(){return jdec(rv("last_assistant_message")) ~ /(^|\n)[ \t]*(\*\*)?FILL(:|\*\*:|:\*\*) /}
+function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,cat,cfree,cnew,ctake,cready,since,IDS,qat,fat,vat,fn,rn,lead,curfill,tl,why,ask,bat,repo,num,key,prs,asked){
   if(ev!=""&&ev!="Stop")exit
-  if(rv("stop_hook_active")=="true"||sa!=""||sid=="")exit
-  f=ENVIRON["WAITS"] "/" sid ".jsonl";n=0;RS="\n"
+  if(sa!=""||sid=="")exit
+  f=ENVIRON["WAITS"] "/" sid ".jsonl";n=0
+  # The turn that answers a block is never blocked again, but its FILL line must be kept: it holds for 60 min.
+  if(rv("stop_hook_active")=="true"){if(fillsaid()&&(getline l < f)>0)printf "L {\"at\":%.0f,\"type\":\"fill\"}\n",NOW;exit}
+  RS="\n"
   while((getline l < f)>0){ty=lstr(l,"type")
     if(ty=="pr"||ty=="prnudged"){
       repo=lstr(l,"repo");num=lnum(l,"number")
@@ -314,11 +319,12 @@ function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,ca
       continue}
     at=lnum(l,"at");if(at<NOW-604800)continue
     w=lstr(l,"wid")
-    if(ty=="capacity"){if(at>=cat){cat=at;cfree=lnum(l,"free")}}
-    else if(ty=="queued"){if(at>qat)qat=at;if(at>bat)bat=at}
+    if(ty=="capacity"){if(at>=cat){cat=at;cfree=lnum(l,"free");since=0;cnew=(l ~ /"takeable":[0-9]/ && l ~ /"ready":[0-9]/);ctake=lnum(l,"takeable");cready=lnum(l,"ready")}}
+    else if(ty=="queued"){if(at>qat)qat=at;if(at>bat)bat=at;since++}
     else if(ty=="fill"){if(at>fat)fat=at}
-    else if(ty=="fillnudged"){if(at>fn)fn=at}
-    else if(ty=="launch"){tl=lstr(l,"tool");if((tl=="request_work"||tl=="request_test_run"||tl=="request_experiment")&&at>qat)qat=at
+    else if(ty=="verdictfill"){if(at>vat)vat=at}
+    else if(ty=="fillnudged"){if(at>fn)fn=at;if(index(l,"\"ask\":\"read\"")&&at>rn)rn=at}
+    else if(ty=="launch"){tl=lstr(l,"tool");if(tl=="request_work"||tl=="request_test_run"||tl=="request_experiment"){if(at>qat)qat=at;since+=split(lstr(l,"id"),IDS," ")}
       if(at>NOW-86400){n++;LA[n]=at;LI[n]=lstr(l,"id") " (" lstr(l,"desc") ")"}}
     else if(ty=="backstop"){u=lnum(l,"until");if(w=="")w="#" at;if(KU[w]>u)u=KU[w];KU[w]=u;BU[w]=u;BL[w]=(lnum(l,"live")||(w in WS));if(lnum(l,"rep"))KR[w]=1}
     else if(ty=="waiter"){WS[w]=1;if(w in BU)BL[w]=1}
@@ -332,20 +338,27 @@ function stop(  w429,cron,f,l,ty,at,w,u,n,cnt,i,names,LA,LI,BU,BL,KU,KR,WS,mc,ca
   if(!ENVIRON["SIGNED_IN"])exit
   for(w in BU)if(BU[w]>NOW&&BL[w]&&KR[w])lead=1
   if(lead){
-    # FF5 (NB, owner 2026-12-09): a lead on watch ticks reads get_build_capacity and, with free PCs, queues work or writes a FILL: line.
+    # FF5 (NB, owner 2026-12-09, rule of 2026-12-23): a lead on watch ticks reads get_build_capacity and, while more slots can take a job
+    # than it has ready, queues work or writes a FILL: line.
     # Only a session that has read get_build_capacity or called add_backlog is a lead; asked at most once per 25 min. A request_work /
     # request_test_run / request_experiment launch alone does not make a lead: the wait backstop makes every launcher hold a repeating
     # watch, so counting launches would gate every session that waits on a job. After a capacity read such a launch counts as queued.
-    if(!(cat>0||bat>0)||(fn>0&&NOW-fn<1500))exit
-    lam=jdec(rv("last_assistant_message"));curfill=(lam ~ /(^|\n)[ \t]*FILL: /)
+    if(!(cat>0||bat>0))exit
+    curfill=fillsaid()
     if(curfill)printf "L {\"at\":%.0f,\"type\":\"fill\"}\n",NOW
-    why=""
-    if(cat==0||NOW-cat>2700)why="you have not called get_build_capacity in the last 45 minutes (one per watch tick)"
-    else if(cfree>0&&qat<cat&&fat<cat&&!curfill)why="get_build_capacity showed " cfree " free build slot(s) and you queued nothing since"
+    if(fn>0&&NOW-fn<1500)exit
+    why="";ask=""
+    if(cat==0||NOW-cat>=3600){
+      if(rn>0&&NOW-rn<3600)exit
+      why="you have not called get_build_capacity in the last 60 minutes (one per watch tick)";ask=",\"ask\":\"read\""}
+    else if(curfill||(fat>0&&NOW-fat<3600)||(vat>0&&vat>=cat))exit
+    else if(cnew){since+=cready
+      if(ctake>=2&&since<ctake)why=ctake " slots can take a job, " since " of your jobs " (since==1?"is":"are") " ready"}
+    else if(cfree>0&&qat<cat)why="get_build_capacity showed " cfree " free build slot(s) and you queued nothing since"
     if(why=="")exit
-    if(vok()){printf "L {\"at\":%.0f,\"type\":\"fill\"}\n",NOW;exit}
-    printf "L {\"at\":%.0f,\"type\":\"fillnudged\"}\n",NOW
-    print "B FILL GATE: " why ". Owner rule 2026-12-09: on every watch tick call get_build_capacity; with free PCs, queue work now (request_work, or add_backlog items for the pool fill), or write one line starting FILL: <why every free PC is better left idle>. An idle PC with needed work waiting is the failure. Do that before ending the turn."
+    if(vok()){printf "L {\"at\":%.0f,\"type\":\"verdictfill\"}\n",NOW;exit}
+    printf "L {\"at\":%.0f,\"type\":\"fillnudged\"%s}\n",NOW,ask
+    print "B FILL GATE: " why ". Owner rule 2026-12-09: on every watch tick call get_build_capacity; queue every needed item you know of (review fixes, audit gaps, next steps with after: [parent job]), or write one line FILL: <why nothing needed is left>. Never filler. Do that before ending the turn."
     exit}
   if(cron)exit # a session cron is a backstop too (a 429 on a new watch changes nothing)
   cnt=0;names=""
@@ -407,7 +420,12 @@ END{if(NR!=1)exit;NOW=ENVIRON["NOW"]+0
     else if(match(x,BQ "slotsTotal" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);sub(/.*: */,"",m);st=m+0
       if(match(x,BQ "slotsBusy" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);sub(/.*: */,"",m);f=st-m;if(f<0)f=0;k=1}}
     if(!k)while(match(x,BQ "buildCapacity" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);x=substr(x,RSTART+RLENGTH);sub(/.*: */,"",m);f+=m;k++}
-    if(k)printf "L {\"at\":%.0f,\"type\":\"capacity\",\"free\":%d}\n",NOW,f
+    # takeableSlots (the top-level one comes before pcs[]) and poolShares.you.queuedStartable: both or neither (an old reply has none).
+    nums="";tk=""
+    if(match(tr,BQ "takeableSlots" BQ " *: *[0-9]+")){tk=substr(tr,RSTART,RLENGTH);sub(/.*: */,"",tk)}
+    if(tk!=""&&match(tr,BQ "you" BQ " *: *[{]")){x=substr(tr,RSTART+RLENGTH)
+      if(match(x,BQ "queuedStartable" BQ " *: *[0-9]+")){m=substr(x,RSTART,RLENGTH);sub(/.*: */,"",m);nums=sprintf(",\"takeable\":%d,\"ready\":%d",tk,m)}}
+    if(k)printf "L {\"at\":%.0f,\"type\":\"capacity\",\"free\":%d%s}\n",NOW,f,nums
     exit}
   if(t==P "add_backlog"){if(!err&&rec)printf "L {\"at\":%.0f,\"type\":\"queued\"}\n",NOW;exit}
   if(t==P "unwatch"){if(rec&&!err&&wwid ~ /^[A-Za-z0-9_-]+$/&&length(wwid)<=64)rec1("unwatch",wwid);exit}
