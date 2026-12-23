@@ -406,9 +406,25 @@ END { best = ""; top = 0; tie = 0
   if (top > 0 && !tie) print best
 }'
 
+# GL29: MIND_SUPPORTS (set by the launcher: names joined by "|", nearest first) as the items of a JSON array, or nothing. Each name is filtered as a
+# title is; an empty one, one over 60 characters or with control or invalid bytes is skipped; at most 5, the server's cap.
+hello_supports() {
+  # A newline is a control byte like any other: it must drop its name, not split it.
+  { printf '%s' "${MIND_SUPPORTS:-}" | tr '\n|' '\001\n'; echo; } | {
+    _list=; _ln=0
+    while [ "$_ln" -lt 5 ] && IFS= read -r _name; do
+      _name=$(hello_clean "$_name" 61)
+      [ -n "$_name" ] && [ "$(hello_chars "$_name")" -le 60 ] || continue
+      _e=$(hjs "$_name"); _list="$_list${_list:+,}\"$_e\""; _ln=$((_ln + 1))
+    done
+    printf '%s' "$_list"
+  }
+}
+
 # mind-checkin hello-send SESSION: run by the hook, detached, at most once per 5 minutes per session (the hook keeps the stamp). The cwd and the transcript
 # path come in MIND_HELLO_CWD / MIND_HELLO_TP. Per signed-in origin: step 1 (the session, its repo and branch); only when the answer says known:true, step 2
-# (title, snippet), and only when they changed. Never prints; the caller exits 0.
+# (title, snippet), and only when they changed. An origin whose step 1 answer has goalsSessions also gets titled and supportsNames (GL28, GL29),
+# only with hello on. Never prints; the caller exits 0.
 cmd_hello_send() {
   _mode=$(hello_mode)
   sid=$(sanitize "${1:-}")
@@ -473,13 +489,13 @@ cmd_hello_send() {
   _base=${_cwd%"${_cwd##*[!/]}"}; _base=${_base##*/}
   _fold=$(hello_clean "$(printf '%s' "$_base" | sed -e 's/^[ 	]*//' -e 's/[ 	]*$//')" 61)
   [ -n "$_fold" ] && [ "$(hello_chars "$_fold")" -le 60 ] || _fold="Claude Code session"
-  title=$_fold; snippet=
+  title=$_fold; snippet=; _titled=
   if [ "$_mode" = on ] && [ -n "$_tpok" ]; then
     _size=$(wc -c < "$_tp" 2>/dev/null) || _size=0
     _cut=0; [ "$_size" -gt 262144 ] && _cut=1
     _t=$(tail -c 262144 "$_tp" 2>/dev/null | MIND_CUT=$_cut awk "$HELLO_LIB$TAB$HELLO_TITLE_AWK" 2>/dev/null | head -n 1) || _t=
     _t=$(hello_clean "$_t" 61)
-    if [ -n "$_t" ] && [ "$(hello_chars "$_t")" -le 60 ]; then title=$_t; fi
+    if [ -n "$_t" ] && [ "$(hello_chars "$_t")" -le 60 ]; then title=$_t; _titled=1; fi
     mkdir -p "$dir/sessions" 2>/dev/null
     if [ ! -f "$dir/sessions/$sid.hello" ]; then
       _p=$(head -c 65536 "$_tp" 2>/dev/null | awk "$HELLO_LIB$TAB$HELLO_PROMPT_AWK" 2>/dev/null | head -n 1) || _p=
@@ -488,7 +504,15 @@ cmd_hello_send() {
     fi
     snippet=$(head -n 1 "$dir/sessions/$sid.hello" 2>/dev/null | head -c 800)
   fi
+  # GL28, GL29: the fields only a Mind with goalsSessions takes (its step 2 schema is strict, so an older one would refuse the title too). Other
+  # sessions' names are titles, so they need "hello on" as the title does; with no messaging socket (claude -p) the session supports nobody.
+  _goals=; [ -z "$_titled" ] || _goals=',"titled":true'
+  if [ "$_mode" = on ] && [ -n "${CLAUDE_CODE_MESSAGING_SOCKET:-}" ] && [ -n "${MIND_SUPPORTS:-}" ]; then
+    _list=$(hello_supports)
+    [ -z "$_list" ] || _goals="$_goals,\"supportsNames\":[$_list]"
+  fi
   _sum=$(printf '%s\n%s' "$title" "$snippet" | cksum); _sum=${_sum%% *}
+  _gsum=$_sum; [ -z "$_goals" ] || { _gsum=$(printf '%s\n%s\n%s' "$title" "$snippet" "$_goals" | cksum); _gsum=${_gsum%% *}; }
   mkdir -p "$dir/sessions" 2>/dev/null
   while IFS=$TAB read -r _o _r; do
     case $_r in *[!A-Za-z0-9._/-]*|'') continue ;; esac
@@ -522,19 +546,22 @@ HELLO_EOF
       200) grep -Eq '"known" *: *true' "$TMP/body" || continue ;;
       *) continue ;;
     esac
+    # GL30: this origin's latest answer decides what its step 2 carries, and so what its resend sum covers.
+    _gx=; _s=$_sum
+    if grep -Eq '"goalsSessions" *: *true' "$TMP/body"; then _gx=$_goals; _s=$_gsum; fi
     _ok=$(okey "$_o")
     # Not re-sent while unchanged, but at least once an hour: a record the server made again (swept, or a Mind that now names the repo) gets its
     # title back. A line is "<origin key> <sum> <epoch>".
     _now=$(date +%s)
-    _last=$(awk -v k="$_ok" -v s="$_sum" '$1 == k && $2 == s { print $3 }' "$dir/sessions/$sid.hello-sent" 2>/dev/null | tail -n 1)
+    _last=$(awk -v k="$_ok" -v s="$_s" '$1 == k && $2 == s { print $3 }' "$dir/sessions/$sid.hello-sent" 2>/dev/null | tail -n 1)
     case $_last in ''|*[!0-9]*) _last=0 ;; esac
     [ $((_now - _last)) -ge 3600 ] || continue
     _sn=; [ -z "$snippet" ] || { _e=$(hjs "$snippet"); _sn=",\"snippet\":\"$_e\""; }
     _t=$(hjs "$title")
-    _body="{\"step\":2,\"sessionId\":\"$sid\",\"title\":\"$_t\"$_sn}"
+    _body="{\"step\":2,\"sessionId\":\"$sid\",\"title\":\"$_t\"$_sn$_gx}"
     req "$_o/api/v1/sessions/hello" "$(cq "$_body")" "$TOKEN" application/json
     case $CODE in
-      2??) { grep -vF -- "$_ok " "$dir/sessions/$sid.hello-sent" 2>/dev/null | tail -n 9; printf '%s %s %s\n' "$_ok" "$_sum" "$_now"; } > "$dir/sessions/$sid.hello-sent.tmp.$$" && mv -f "$dir/sessions/$sid.hello-sent.tmp.$$" "$dir/sessions/$sid.hello-sent" ;;
+      2??) { grep -vF -- "$_ok " "$dir/sessions/$sid.hello-sent" 2>/dev/null | tail -n 9; printf '%s %s %s\n' "$_ok" "$_s" "$_now"; } > "$dir/sessions/$sid.hello-sent.tmp.$$" && mv -f "$dir/sessions/$sid.hello-sent.tmp.$$" "$dir/sessions/$sid.hello-sent" ;;
     esac
   done < "$TMP/hello-targets"
   return 0
