@@ -411,16 +411,22 @@ END { best = ""; top = 0; tie = 0
 # (title, snippet), and only when they changed. Never prints; the caller exits 0.
 cmd_hello_send() {
   _mode=$(hello_mode)
-  [ "$_mode" != none ] || return 0
   sid=$(sanitize "${1:-}")
   # The server takes only a Claude Code session id, a lower-case UUID (FOCUS_SESSION_ID_RE); it also names the files below.
   case $sid in ????????-????-????-????-????????????) ;; *) return 0 ;; esac
   case $sid in *[!0-9a-f-]*) return 0 ;; esac
+  # GL30: with hello off for good, no later answer could take the goals mark away.
+  [ "$_mode" != none ] || { rm -f "$dir/sessions/$sid.goals"; return 0; }
   init_tmp
   # An unbound session never reaches cmd_send's sweep: forget its files after two days too.
   find "$dir/sessions" "$dir/stamps" -type f ! -name '*.follow' ! -name '*.jobs' ! -name '*.watches' -mmin +2880 -exec rm -f {} \; 2>/dev/null
   signed_in_origins > "$TMP/hello-origins"
   [ -s "$TMP/hello-origins" ] || return 0
+  # PP34: the plugin's name may sit in several origins' lists; its bindings go only to the origin a send would pick (MIND_URL's, or the one
+  # origin that lists it). Worked out before any loop: origin_for_server sets _o.
+  _pown=; if origin_for_server "$PLUGIN_SERVER" 2>/dev/null; then _pown=$ORIGIN; fi
+  # GL30: a goals mark that another origin granted goes: the plugin's tools no longer reach that Mind.
+  [ ! -f "$dir/sessions/$sid.goals" ] || [ "$(rd "$dir/sessions/$sid.goals")" = "$_pown" ] || rm -f "$dir/sessions/$sid.goals"
   _cwd=${MIND_HELLO_CWD:-}; _tp=${MIND_HELLO_TP:-}
   case $_cwd in [A-Za-z]:\\*) _cwd=$(printf '%s' "$_cwd" | tr '\\' '/') ;; esac
   case $_tp in [A-Za-z]:*) _tp=$(printf '%s' "$_tp" | tr '\\' '/') ;; esac
@@ -484,9 +490,6 @@ cmd_hello_send() {
   fi
   _sum=$(printf '%s\n%s' "$title" "$snippet" | cksum); _sum=${_sum%% *}
   mkdir -p "$dir/sessions" 2>/dev/null
-  # PP34: the plugin's name may sit in several origins' lists; its bindings go only to the origin a send would pick (MIND_URL's, or the one
-  # origin that lists it). Worked out before the loop: origin_for_server sets _o.
-  _pown=; if origin_for_server "$PLUGIN_SERVER" 2>/dev/null; then _pown=$ORIGIN; fi
   while IFS=$TAB read -r _o _r; do
     case $_r in *[!A-Za-z0-9._/-]*|'') continue ;; esac
     repo="\"$_r\""
@@ -507,6 +510,13 @@ HELLO_EOF
     setup_pending "$_o"
     req "$_o/api/v1/sessions/hello" "$(cq "$_body")" "$TOKEN" application/json "$SETUP_HDR"
     [ -z "$SETUP_HDR" ] || setup_mark "$_o"
+    # GL30: the goals mark, from the answer of the plugin tools' origin only. The plugin's hook reminds a marked session to send its ETA.
+    # A 204 or an answer without goalsSessions removes it; no answer or an error leaves it.
+    if [ "$_o" = "$_pown" ]; then
+      case $CODE in
+        200|204) if [ "$CODE" = 200 ] && grep -Eq '"goalsSessions" *: *true' "$TMP/body"; then wr "$dir/sessions/$sid.goals" "$_o"; else rm -f "$dir/sessions/$sid.goals"; fi ;;
+      esac
+    fi
     case $CODE in
       401) if lock_take "$dir/checkin.lock"; then wr "$(odir "$_o")/access_exp" 0; lock_release; fi; continue ;;
       200) grep -Eq '"known" *: *true' "$TMP/body" || continue ;;
@@ -1432,6 +1442,8 @@ cmd_logout() {
       rm -rf "$od"
     done
   fi
+  # GL30: no hello runs without a sign-in, so the goals marks go now; the next hello of a session still marked writes its own again.
+  rm -f "$dir"/sessions/*.goals
   printf 'Signed out on this computer. To also cut every token off at the server, use "Log out everywhere" in the app.\n'
 }
 

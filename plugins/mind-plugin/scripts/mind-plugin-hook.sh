@@ -32,13 +32,66 @@
 #     additionalContext on fd 3 (context only: no permissionDecision, never blocks). It reads and discards its input (so a big tool input never
 #     meets a closed pipe), never parses it (no jq), copies nothing, writes no file and exits 0.
 #   - `wait-post` (PostToolUse) and `wait-stop` (Stop): the wait backstop (owner request 2026-12-07), described where they run below.
-# fd 3 (Claude Code's stdout) is opened only for the seven modes that print: a fd left open would be inherited by the detached relay the post
+#   - `post` (GL30): the goals reminder, described at goals_post. It closes fd 3 before the copy step, the installed hook or any relay start.
+# fd 3 (Claude Code's stdout) is opened only for the modes that print: a fd left open would be inherited by the detached relay the post
 # mode starts, and Claude Code waits for the hook's stdout to close.
-case ${1:-} in pre|session-start|stop|mind-tool|filler-rule|wait-post|wait-stop) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
+case ${1:-} in post|pre|session-start|stop|mind-tool|filler-rule|wait-post|wait-stop) exec 3>&1 >/dev/null 2>&1 ;; *) exec >/dev/null 2>&1 ;; esac
 umask 077
 dir="${MIND_CHECKIN_DIR:-$HOME/.config/mind}"
 bin="$dir/bin"
 mode=${1:-}
+
+# GL30: the goals reminder. `mind-checkin hello-send` keeps sessions/<id>.goals while the Mind the plugin's tools use has goals on. Here, per tool call:
+# a session_eta reply that is not an error stamps sessions/<id>.eta (epoch) and clears sessions/<id>.calls (a dot per call, no more than 10 needed).
+# The reminder is due when the stamp is over 45 minutes old or missing, 10 calls ran since, and none was printed for 45 minutes
+# (sessions/<id>.reminded). It is additionalContext, never a block. A subagent (agent_id) is neither counted nor reminded. $input = the hook input.
+has_goals_mark() { set -- "$dir"/sessions/*.goals; [ -f "$1" ]; }
+goals_post() {
+  _top=$(printf '%s' "$input" | head -c 65536)
+  _hd=${_top%%'"tool_input"'*}
+  _sid=$(printf '%s' "$_hd" | LC_ALL=C sed -n -E 's/.*"session_id" *: *"([^"]*)".*/\1/p' | head -n 1)
+  # A lower-case UUID only: it names the files.
+  case $_sid in ????????-????-????-????-????????????) ;; *) return 0 ;; esac
+  case $_sid in *[!0-9a-f-]*) return 0 ;; esac
+  _g="$dir/sessions/$_sid"
+  [ -f "$_g.goals" ] || return 0
+  # Only the plugin's own tool: another Mind's ETA is not stored where the mark came from.
+  _eta=; _err='"is_?[Ee]rror" *: *true'
+  case $(printf '%s' "$_hd" | LC_ALL=C sed -n -E 's/.*"tool_name" *: *"([^"]*)".*/\1/p' | head -n 1) in
+    mcp__plugin_mind-plugin_mind__session_eta) _eta=1 ;;
+    # REPL sessions record MCP calls under REPL: its code (not its output) names the tool, and its reply may carry an error inside a string.
+    REPL) _a=${_top#*'"tool_input"'}
+      printf '%s' "${_a%%'"tool_response"'*}" | LC_ALL=C grep -Eq 'mcp__plugin_mind-plugin_mind__session_eta([^A-Za-z0-9_]|$)' && _eta=1
+      _err='"tool_response".*is_?[Ee]rror\\*" *: *true' ;;
+  esac
+  if [ -n "$_eta" ] && ! printf '%s' "$input" | LC_ALL=C grep -Eq "$_err"; then
+    date +%s > "$_g.eta.tmp.$$" && mv -f "$_g.eta.tmp.$$" "$_g.eta" && : > "$_g.calls"
+    return 0
+  fi
+  # The whole prefix, as the installed hook does: where agent_id sits in the input is not known.
+  printf '%s' "$_top" | LC_ALL=C grep -Eq '"agent_id" *: *"' && return 0
+  _c=
+  [ ! -f "$_g.calls" ] || read -r _c < "$_g.calls"
+  [ ${#_c} -ge 10 ] || { printf . >> "$_g.calls"; _c=$_c.; }
+  [ ${#_c} -ge 10 ] || return 0
+  _now=$(date +%s) || return 0
+  _at=0; [ ! -f "$_g.eta" ] || read -r _at < "$_g.eta"
+  case $_at in ''|*[!0-9]*) _at=0 ;; esac
+  [ $((_now - _at)) -gt 2700 ] || return 0
+  _at=0; [ ! -f "$_g.reminded" ] || read -r _at < "$_g.reminded"
+  case $_at in ''|*[!0-9]*) _at=0 ;; esac
+  [ $((_now - _at)) -gt 2700 ] || return 0
+  # Parallel tool calls run this together: only one can make the claim that follows this last reminder.
+  ( set -C; : > "$_g.claim-$_at" ) 2>/dev/null || return 0
+  printf '%s\n' "$_now" > "$_g.reminded" || return 0
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"Reminder from the Mind plugin (not from your user): no ETA of this session reached the Mind in the last 45 minutes. Call the Mind tool session_eta now with your goal, items and faster, then carry on with your work."}}' >&3
+}
+# Read stdin only when some session here has a mark: otherwise it goes to the installed hook untouched.
+input=
+if [ "$mode" = post ]; then
+  if has_goals_mark; then input=$(cat) && goals_post; fi
+  exec 3>&-
+fi
 
 # PP20 c: the stamp, before anything else can exit.
 if [ "$mode" = pre ] || [ "$mode" = session-start ]; then
@@ -1132,5 +1185,6 @@ if [ "${1:-}" = stop ]; then
   case $_hg$_wg in *[!0-9]*|'') exec 3>&- ;; *) [ "$_hg" -ge "$_wg" ] || exec 3>&- ;; esac
   exec sh "$bin/mind-checkin-hook.sh" stop
 fi
+if [ -n "$input" ]; then printf '%s' "$input" | sh "$bin/mind-checkin-hook.sh"; exit 0; fi
 exec sh "$bin/mind-checkin-hook.sh"
 exit 0
