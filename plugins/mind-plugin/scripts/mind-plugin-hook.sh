@@ -56,15 +56,9 @@ goals_post() {
   _g="$dir/sessions/$_sid"
   [ -f "$_g.goals" ] || return 0
   # Only the plugin's own tool: another Mind's ETA is not stored where the mark came from.
-  _eta=; _err='"is_?[Ee]rror" *: *true'
-  case $(printf '%s' "$_hd" | LC_ALL=C sed -n -E 's/.*"tool_name" *: *"([^"]*)".*/\1/p' | head -n 1) in
-    mcp__plugin_mind-plugin_mind__session_eta) _eta=1 ;;
-    # REPL sessions record MCP calls under REPL: its code (not its output) names the tool, and its reply may carry an error inside a string.
-    REPL) _a=${_top#*'"tool_input"'}
-      printf '%s' "${_a%%'"tool_response"'*}" | LC_ALL=C grep -Eq 'mcp__plugin_mind-plugin_mind__session_eta([^A-Za-z0-9_]|$)' && _eta=1
-      _err='"tool_response".*is_?[Ee]rror\\*" *: *true' ;;
-  esac
-  if [ -n "$_eta" ] && ! printf '%s' "$input" | LC_ALL=C grep -Eq "$_err"; then
+  # A call made inside a REPL script fires this hook itself, under the tool's own name, so the script's REPL input never stamps.
+  if [ "$(printf '%s' "$_hd" | LC_ALL=C sed -n -E 's/.*"tool_name" *: *"([^"]*)".*/\1/p' | head -n 1)" = mcp__plugin_mind-plugin_mind__session_eta ] &&
+    ! printf '%s' "$input" | LC_ALL=C grep -Eq '"is_?[Ee]rror" *: *true'; then
     date +%s > "$_g.eta.tmp.$$" && mv -f "$_g.eta.tmp.$$" "$_g.eta" && : > "$_g.calls"
     return 0
   fi
