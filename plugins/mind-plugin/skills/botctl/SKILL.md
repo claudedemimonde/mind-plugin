@@ -81,7 +81,7 @@ Do it yourself, then ask the person only to confirm:
 
 ## 5. Rotate a key
 
-`botctl rotate ID`. It opens the page where a new key is made. Person steps: make the new key there and copy it (do not paste it anywhere). Then press Enter in the terminal. botctl reads the clipboard, checks the key's shape, tests it BEFORE changing anything, keeps the old one in the item's "previous" field, updates 1Password and every place in `used_by`, and clears the clipboard. If a target fails: `botctl rotate ID --resume`. Last person step: revoke the old key on the same page. If the bot is marked `old_dies_on_rotate`, warn first: there is no roll-back once the new key is made.
+`botctl rotate ID`. It opens the page where a new key is made. Person steps: make the new key there and copy it (do not paste it anywhere). Then press Enter in the terminal. botctl reads the clipboard, checks the key's shape, tests it BEFORE changing anything, keeps the old one in the item's "previous" field, updates 1Password and every place in `used_by`, and clears the clipboard. If a target fails: `botctl rotate ID --resume`. Last person step: revoke the old key on the same page. First read what botctl printed above that line: if it says the Mind server still has the old key, `deploy/gce/gce-deploy --tag current` must run before the revoke; if it says "Not checked", look for the bot id in the Mind checkout's `deploy/gce/gce.env.tpl` first. If the bot is marked `old_dies_on_rotate`, warn first: there is no roll-back once the new key is made.
 Because `!` commands cannot take keyboard input, the person runs `botctl rotate` in their own terminal window, not through `!`.
 
 ## 6. A flagged or locked account

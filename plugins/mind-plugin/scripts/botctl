@@ -373,6 +373,7 @@ rotate_finish() { # id url
   elif valid_date "$exp"; then set_state "$1" expires "$exp"
   else echo "not a date: expiry left unchanged"; fi
   hist_add "$1" rotated; rm -f "$STATE/rotate-$1.json"
+  mind_server_key_note "$1"
   echo "Now revoke the OLD key${2:+ at $2}."
 }
 cmd_rotate() {

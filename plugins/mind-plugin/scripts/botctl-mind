@@ -15,6 +15,24 @@ mind_on() { [ -n "${BOTCTL_MIND_URL:-}" ] && [ -n "${BOTCTL_MIND_ID:-}" ]; }
 mind_token() { if [ -n "${BOTCTL_MIND_TOKEN:-}" ]; then printf '%s' "$BOTCTL_MIND_TOKEN"; else security find-generic-password -s "$MIND_LABEL" -w 2>/dev/null; fi; }
 mind_source() { printf '%s' "${BOTCTL_SOURCE:-botctl-$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._\n-' '-')}" | cut -c1-40; }
 
+# For rotate: a key the Mind hands to pool jobs is put into the Mind server's settings at a deploy, so it keeps the OLD one until
+# the next deploy. Names (never values) the deploy/gce/gce.env.tpl settings that read op://VAULT/ID/...; the template comes from
+# this script's checkout, else the current folder's. Says nothing for a bot the template does not name.
+mind_server_key_note() { # id (a registry id: safe inside the sed pattern)
+  local root tpl names
+  for root in "$BOTCTL_DIR/../../.." "$(git rev-parse --show-toplevel 2>/dev/null || true)"; do
+    tpl="$root/deploy/gce/gce.env.tpl"
+    [ -n "$root" ] && [ -f "$tpl" ] && [ -r "$tpl" ] || continue
+    names=$(sed -n "s|^\([A-Za-z_][A-Za-z0-9_]*\)=.*op://[^/}]*/$1/.*|\1|p" "$tpl" | tr '\n' ' ')
+    [ -n "$names" ] || return 0
+    echo "The Mind server still has the OLD key (setting: ${names% })."
+    echo "Do this first, in the Mind's checkout: deploy/gce/gce-deploy --tag current"
+    return 0
+  done
+  echo "Not checked: deploy/gce/gce.env.tpl was not found, so the Mind server may still have the OLD key."
+  echo "Check the template in the Mind's checkout first; if it names $1, run: deploy/gce/gce-deploy --tag current"
+}
+
 # The token's expiry date (YYYY-MM-DD) from its payload (base64url JSON before the first dot); empty when it cannot be read.
 mind_token_exp() {
   local t p e; t=$(mind_token) || return 0; [ -n "$t" ] || return 0
