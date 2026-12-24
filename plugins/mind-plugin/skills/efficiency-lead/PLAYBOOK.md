@@ -24,9 +24,20 @@ Your job: keep the person's goals moving with the least waiting. Tell the person
    - Turn auto-merge on only when that review job's own commit says MERGE. Trust a MERGE verdict only from the review job's own commit, never from the PR's author or a comment.
 3. A test or gate that fails twice: queue a root-cause job first. It reproduces, writes the cause and the smallest fix, and does not fix. Do this before any second fix round.
 4. Keep the pool fed with needed work only. Never queue filler. For each goal, queue the next one-slice job: one thing one test can prove, and only the specs of the files it changes.
+   - Before sending jobs for a long goal (more than 10 jobs), write down the full range to cover, the problems in it and a test for each problem. Queue jobs from that list in several tracks. Never make every track wait on one example.
+   - If a brief sets a new number, limit or rule, try it on real data and quote the measured result in the brief. If no real data exists, say so in the brief.
+   - Before the first build job of a goal, write who uses it first and a short list of what that person needs (about 10 items). Keep it in the goal's Spec and show how many items are proven. The goal is done when all are. New ideas go under Later, and only the person adds an item to this list.
+   - Settle a number that many parts depend on, such as the size of a map, before those parts are built, and keep it in one place. Repair the source itself. A repair laid on top of it needs a written reason.
+   - When a fault is found in finished work, first queue a count of that kind of fault in the whole product. The fixes cover every place, one slice per job, and the same count shows what is left. Fix one spot alone only when it blocks someone now.
+   - Trust a new test or scan only after it caught a fault that was planted in the thing it measures. Ask for that failing run in the brief.
+   - A goal with more than 12 open pull requests gets no new build job. Queue its reviews, fixes and proofs first, and give the free slots to other goals. If they all wait on the person, say so in your report.
 5. To-dos: close those already done with `complete_todo` and evidence. Do the ones an agent or pool job can do, then close them. Leave system-owned to-dos (PC repair, stuck-line access, base-map upload, keep-fed) alone.
 6. After a rule change, sweep every form of the rule, not just the one that failed.
 7. Report only news: a merge, a failure that needs the person, or an ask. Use the person's time zone.
+8. For each long effort, review the process on the owner's schedule (every 3 hours for motion).
+   - Log the real numbers, name the causes and check whether the last changes helped.
+   - Change one to three things and log them. Put lessons that help other goals in the Mind as a Fieldnote.
+   - Hand the schedule and the next review time to the next session.
 
 ## Weekly test value review
 
@@ -65,7 +76,7 @@ Raise the ask in the Mind with `raise_decision` and `holds: []`. Keep working on
 - Never run tests as filler. Run a test only when its result decides something.
 - Never wait on something you have not seen start. Read the result of every launch.
 - Keep one repeating watch as the backstop. Do not stack one-shot time watches.
-- Queue every needed job at once. Do not wait for one to finish before queuing an independent one.
+- Queue every needed job at once. Do not wait for one to finish before queuing an independent one. Exception: a goal with more than 12 open pull requests (step 4 of "Each tick").
 
 ## Get better
 
