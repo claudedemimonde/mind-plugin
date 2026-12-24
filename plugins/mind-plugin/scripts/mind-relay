@@ -42,7 +42,8 @@
 #    Coalescing: done/PASS results of a session wait and go out as ONE turn (a line each) at most every 10 minutes (MIND_RELAY_JOB_COALESCE minutes or
 #    job-coalesce-min, 0 = off); FAIL, BLOCKED, ROUND_CAP, held and push-refused results still post at once.
 #  - Watches (BT27-BT37): `mind-checkin watch` writes `W <epoch> <watchId>` lines to relays/KEY.watches (PP20 a), the hook still to sessions/<id>.watches, which the relay keeps reading (migration); the relay appends `D <watchId>`
-#    when an id was posted or the server called it denied. The poll names the open ids (at most 20, never one it holds as fired). A fired answer
+#    when an id was posted or the server called it denied. The poll names the open ids (at most 20, never one it holds as fired; with more open they
+#    take turns, see watches_open, and the poll waits shorter). A fired answer
 #    (`K id fired "quoted firedText"`) is kept in relays/KEY.wended and posted in ONE turn with whatever else that poll brings: a job turn, a
 #    message turn, or a turn of its own. WR1: it does NOT use the job-turn cap; its own pace is one turn carrying watches every 2 minutes
 #    (relays/KEY.wpace, stamped by every turn that carries a fired watch and by a tick-only turn), a paused relay posts nothing, and a held one is never named again.
@@ -92,6 +93,9 @@ CAP_DAY=40
 NOTICE_TTL=86400
 FOLLOWS_MAX=10
 WPACE=$(num "${MIND_RELAY_WPACE:-}" 120)
+# With more than 20 open watches, the seconds of long poll a full round of them is spread over. Under the Mind's 2 minutes: a watch no relay has
+# polled by then is reported as one nothing polls (PP20 d), and a new one may wait a whole round for its first turn.
+WROUND=90
 BUNDLE_EVERY=$(num "${MIND_RELAY_BUNDLE:-}" 900)
 # Setting: done/PASS job results of a session are coalesced into ONE turn at most every JOB_COALESCE_MIN minutes (default 10, 0 = off). The value is
 # MIND_RELAY_JOB_COALESCE (minutes) or the first line of $dir/job-coalesce-min; MIND_RELAY_JOB_COALESCE_SEC (seconds) is for the tests.
@@ -169,6 +173,7 @@ leftf="$dir/relays/$key.left"
 lockd="$dir/relays/$key.lock"
 genf="$dir/relays/$key.gen"
 kwatchesf="$dir/relays/$key.watches"
+wcurf="$dir/relays/$key.wcur"
 tickf="$dir/relays/$key.ticks"
 tendedf="$dir/relays/$key.tended"
 tpostsf="$dir/relays/$key.tposts"
@@ -1509,12 +1514,19 @@ watches_stream() {
     awk -v s="$_sid" '{ print s, $0 }' "$dir/sessions/$_sid.watches" >> "$T/wstream"
   done < "$sidsf"
 }
-# The ids to poll, newest first, at most 20: a W line with no D for its session, and not held as fired (a held id is never sent again).
+# The ids to poll, at most 20: a W line with no D for its session, and not held as fired (a held id is never sent again). With 20 or fewer open: all
+# of them, newest first. With more, every one gets its turn: first those that have ticked (relays/KEY.ticks), at most 5, then the next of the others
+# after the last one polled (relays/KEY.wcur "epoch id"), wrapping around. Then $T/wcur holds "epoch id polls" (the last of this group, and the polls
+# a full round takes); the loop makes it the cursor once the Mind has answered, so a failed poll uses up no turn.
 watches_open() {
-  awk -v cachef="$wendedf" -v tickf="$tickf" '
+  rm -f "$T/wcur"
+  awk -v cachef="$wendedf" -v tickf="$tickf" -v curf="$wcurf" -v nextf="$T/wcur" '
+    # Bare until a tick was seen: a Mind from before BT53 refuses id:seq (400, and the whole poll with it), and only a BT53 Mind ticks.
+    function emit(i) { print ii[i] ((ii[i] in sv) && sv[ii[i]] > 0 ? ":" sv[ii[i]] : "") }
     BEGIN {
       while ((getline l < cachef) > 0) { n = split(l, a, "\t"); if (n >= 2) cache[a[1]] = 1 }
       while ((getline l < tickf) > 0) { n = split(l, a, " "); if (n >= 2 && a[2] ~ /^[0-9]+$/ && length(a[2]) <= 9) sv[a[1]] = a[2] + 0 }
+      if ((getline l < curf) > 0) { n = split(l, a, " "); if (n >= 2 && a[1] ~ /^[0-9]+$/) { cur = 1; ct = a[1] + 0; cid = a[2] "" } }
     }
     $2 == "D" && NF >= 3 { done[$1 " " $3] = 1; next }
     $2 == "W" && $3 ~ /^[0-9]+$/ && $4 ~ /^[A-Za-z0-9_-]+$/ && length($4) <= 64 { c++; ce[c] = $3 + 0; cs[c] = $1; ci[c] = $4 }
@@ -1523,12 +1535,25 @@ watches_open() {
         if (((cs[i] " " ci[i]) in done) || (ci[i] in cache) || (ci[i] in seen)) continue
         seen[ci[i]] = 1; m++; ee[m] = ce[i]; ii[m] = ci[i]
       }
-      for (k = 1; k <= 20 && k <= m; k++) {
+      many = (m > 20)
+      # Newest first. With more than 20, equal times go by id, so the order is the same on every pass whatever file a line is in.
+      for (k = 1; k <= m; k++) {
         b = 0
-        for (i = 1; i <= m; i++) if (!(i in used) && (b == 0 || ee[i] > ee[b])) b = i
-        # Bare until a tick was seen: a Mind from before BT53 refuses id:seq (400, and the whole poll with it), and only a BT53 Mind ticks.
-        used[b] = 1; print ii[b] ((ii[b] in sv) && sv[ii[b]] > 0 ? ":" sv[ii[b]] : "")
+        for (i = 1; i <= m; i++) if (!(i in used) && (b == 0 || ee[i] > ee[b] || (many && ee[i] == ee[b] && (ii[i] "") < (ii[b] "")))) b = i
+        used[b] = 1; o[k] = b
       }
+      if (!many) { for (k = 1; k <= m; k++) emit(o[k]); exit }
+      for (k = 1; k <= m && p < 5; k++) if (ii[o[k]] in sv) { front[o[k]] = 1; p++; emit(o[k]) }
+      for (k = 1; k <= m; k++) {
+        i = o[k]
+        if (i in front) continue
+        q[++r] = i
+        if (!from && cur && (ee[i] < ct || (ee[i] == ct && (ii[i] "") > cid))) from = r
+      }
+      if (!from) from = 1
+      room = 20 - p
+      for (k = 0; k < room; k++) { i = q[(from - 1 + k) % r + 1]; emit(i) }
+      printf "%.0f %s %d\n", ee[i], ii[i], int((r + room - 1) / room) > nextf
     }' "$T/wstream"
 }
 watches_uncache() {
@@ -1746,7 +1771,7 @@ adopt_old() {
     [ -f "$dir/relays/$_ok.dropped" ] && cat "$dir/relays/$_ok.dropped" >> "$droppedf"
     [ -f "$dir/relays/$_ok.delivered" ] && cat "$dir/relays/$_ok.delivered" >> "$deliveredf"
     [ -f "$dir/relays/$_ok.posts" ] && cat "$dir/relays/$_ok.posts" >> "$postsf"
-    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".held "$dir/relays/$_ok".ticks "$dir/relays/$_ok".tended "$dir/relays/$_ok".tposts "$dir/relays/$_ok".dropped
+    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wcur "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".held "$dir/relays/$_ok".ticks "$dir/relays/$_ok".tended "$dir/relays/$_ok".tposts "$dir/relays/$_ok".dropped
   done
   sort -n "$postsf" 2>/dev/null | tail -n 100 > "$postsf.tmp.$$" && mv -f "$postsf.tmp.$$" "$postsf"
   tail -n 200 "$deliveredf" > "$deliveredf.tmp.$$" 2>/dev/null && mv -f "$deliveredf.tmp.$$" "$deliveredf"
@@ -1836,6 +1861,13 @@ while :; do
   _tw=$(tick_wait)
   # (0 after ticks_flush means a failed post, or a held fired watch whose post failed: keep the normal wait rather than polling every 2 s.)
   if [ -n "$_tw" ] && [ "$_tw" -gt 0 ] && [ "$_tw" -lt "$_pw" ]; then _pw=$_tw; [ "$_pw" -ge 2 ] || _pw=2; fi
+  # More than 20 open watches (watches_open left $T/wcur): each poll waits its share of the round, never under 5 s.
+  if [ -f "$T/wcur" ]; then
+    read -r _ce _ci _cn < "$T/wcur"
+    case $_cn in ''|*[!0-9]*|0) _cn=1 ;; esac
+    _rw=$((WROUND / _cn)); [ "$_rw" -ge 5 ] || _rw=5
+    [ "$_rw" -ge "$_pw" ] || _pw=$_rw
+  fi
   PJOBS=$JOBPOLL; PPR=$JOBPR; PWAIT=
   if [ -z "$paused" ] && session_idle; then PWAIT=$JOBPOLL; fi
   PWATCH=$WATCHPOLL
@@ -1846,6 +1878,7 @@ while :; do
   if [ "$CODE" != 200 ]; then fail || exit 0; continue; fi
   bo=0
   wr "$polledf" "$(date +%s)"
+  [ ! -f "$T/wcur" ] || mv -f "$T/wcur" "$wcurf"
   parse_body
   # Paused on an untested Claude Code: the poll above told the server so; nothing is posted or acked.
   if [ -n "$paused" ]; then
