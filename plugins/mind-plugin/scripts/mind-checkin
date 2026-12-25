@@ -34,6 +34,7 @@
 #   mind-checkin install --launcher [--url ORIGIN] [--no-auto-update]   Mac only (FS6-FS7): sign in for mind:launcher and start the launchd agent
 #                                              (LU12: --no-auto-update sets MIND_LAUNCHER_NO_UPDATE=1 in the agent, so the launcher never applies a U line)
 #   mind-checkin launcher add [owner/name] [path] | auto-add on|off | list | remove owner/name | test   the repos a "Fix in a new session" press may use
+#   mind-checkin launcher find ORIGIN          YM2: run by mind-launcher: add that Mind's repos that sit next to a listed checkout (no network; exit 3 = auto-add is off)
 #   mind-checkin login --launcher / logout --launcher / status   cover the launcher sign-in too
 #
 # Security rules, all load-bearing (BT11, BT13, BT15, BT16):
@@ -2369,9 +2370,23 @@ launcher_lock() {
 }
 # launcher_add REPO PATH: under launcher-repos.lock (own subshell, so the lock is always released), then launcher_add_locked.
 launcher_add() {
-  ( HELD_LOCK=; trap 'lock_release' EXIT
+  ( HELD_LOCK=; trap 'lock_release' EXIT; trap 'exit 130' HUP INT TERM # dash skips the EXIT trap on a signal
     launcher_lock || die "launcher-repos is busy; try again"
-    launcher_add_locked "$1" "$2" )
+    launcher_add_locked "$1" "$2"
+    launcher_unblock "$1" )
+}
+# YM4: repos this Mac refuses (`launcher remove`), one lower-case name per line. MO8, setup, install and `find` skip them; `launcher add` takes one off.
+# The two writers run under launcher-repos.lock.
+blocked_file() { printf '%s/launcher-blocked' "$dir"; }
+launcher_blocked() { grep -qixF -- "$1" "$(blocked_file)" 2>/dev/null; }
+launcher_block() {
+  [ -z "$(tail -c 1 "$(blocked_file)" 2>/dev/null)" ] || echo >> "$(blocked_file)" # no last newline: do not glue two names
+  launcher_blocked "$1" || printf '%s\n' "$1" | tr 'A-Z' 'a-z' >> "$(blocked_file)" || die "cannot write $(blocked_file)"
+}
+launcher_unblock() {
+  launcher_blocked "$1" || return 0
+  _bf=$(blocked_file)
+  awk -v r="$1" 'tolower($0) != tolower(r)' "$_bf" > "$_bf.tmp.$$" && mv -f "$_bf.tmp.$$" "$_bf" || die "cannot write $_bf"
 }
 # launcher_add_locked REPO PATH: checks the path is a checkout of that repo, then writes the line (replacing an old one). The caller holds the lock.
 launcher_add_locked() {
@@ -2392,12 +2407,17 @@ launcher_add_locked() {
   printf 'Added %s -> %s\n' "$_r" "$_top"
 }
 
-# 0 when launcher-repos already lists REPO ($1) at a path that still exists on disk.
+# 0 when launcher-repos already lists REPO ($1) at a path that still exists on disk, or on a drive that is not plugged in (/Volumes/<name>
+# is not there): that line is the person's own pick, not a dead one.
 launcher_repo_live() {
   _lf=$(repos_file)
   [ -s "$_lf" ] || return 1
   _ep=$(awk -F"$TAB" -v r="$1" 'tolower($1) == tolower(r) { print $2; exit }' "$_lf" 2>/dev/null)
-  case $_ep in /*) [ -d "$_ep" ] ;; *) return 1 ;; esac
+  case $_ep in
+    /Volumes/?*) [ -d "$_ep" ] && return 0; _v=${_ep#/Volumes/}; [ ! -d "/Volumes/${_v%%/*}" ] ;;
+    /*) [ -d "$_ep" ] ;;
+    *) return 1 ;;
+  esac
 }
 
 # PN12: one preference for this computer. Without an explicit choice, follow the current pin.
@@ -2441,6 +2461,7 @@ launcher_auto_add() {
   _r=$(repo_of_url "$_url")
   [ -n "$_r" ] && repo_name_ok "$_r" || return 0
   _r=$(printf '%s' "$_r" | tr 'A-Z' 'a-z')
+  launcher_blocked "$_r" && return 0
   _listed=
   for _od in "$dir"/origins/*/; do
     [ -s "${_od}launcher/refresh" ] || continue
@@ -2461,12 +2482,81 @@ launcher_auto_add() {
   launcher_repo_live "$_r" && return 0
   (
     HELD_LOCK=
-    trap cleanup EXIT
+    trap cleanup EXIT; trap 'exit 130' HUP INT TERM
     launcher_lock || exit 0
     launcher_repo_live "$_r" && exit 0
+    launcher_blocked "$_r" && exit 0
     launcher_add_locked "$_r" "$_main" >/dev/null || exit 0
     printf "Added %s to the launcher's repos. Undo: %s/bin/mind-checkin launcher remove %s\nStop automatic additions: %s/bin/mind-checkin launcher auto-add off\n" "$_r" "$dir" "$_r" "$dir"
   ) 2>/dev/null || :
+  return 0
+}
+
+# How many lines of launcher-repos name a folder that is there.
+launcher_live_count() {
+  awk -F"$TAB" '$2 ~ /^\// { print $2 }' "$(repos_file)" 2>/dev/null | { _n=0; while IFS= read -r _p; do [ ! -d "$_p" ] || _n=$((_n + 1)); done; printf '%s' "$_n"; }
+}
+# YM2: a refusal is printed once: again only after a look in which it did not come up.
+find_note() {
+  ! grep -qxF -- "$1" "$TMP/notes" || return 0 # once per look, too
+  printf '%s\n' "$1" >> "$TMP/notes"
+  grep -qxF -- "$1" "$dir/launcher/find-notes" 2>/dev/null || printf '%s\n' "$1"
+}
+# YM2: for each repo of this Mind ($1) with no live line and not blocked, try <parent>/<name> for each parent folder of the listed checkouts.
+# Only that exact path: a parent is never listed or walked. Local only. Prints a line per repo added or newly refused. 3 = auto-add is off.
+launcher_find() {
+  launcher_auto_enabled || return 3
+  _rf="$(odir "$1")/repos"; [ -e "$_rf" ] || _rf="$(odir "$1")/launcher/repos"
+  _lf=$(repos_file)
+  [ -s "$_rf" ] && [ -f "$_lf" ] || return 0
+  init_tmp
+  while IFS=$TAB read -r _n _p _x || [ -n "$_n" ]; do
+    case $_p in /*) [ ! -d "$_p" ] || printf '%s/\n' "${_p%/*}" ;; esac
+  done < "$_lf" | sort -u > "$TMP/parents"
+  awk '{ for (i = 1; i <= NF; i++) print tolower($i) }' "$_rf" > "$TMP/mind"
+  : > "$TMP/notes"
+  # it stops itself before the launcher's 20 s cut-off; the next look starts after the last repo this one reached, so a slow one starves none
+  _end=$(($(now) + $(num "${MIND_FIND_LIMIT:-15}"))); _stopped=
+  _after=$(rd "$dir/launcher/find-after")
+  if [ -n "$_after" ]; then
+    awk -v l="$_after" '{ a[NR] = $0; if ($0 == l) k = NR } END { for (i = 0; i < NR; i++) print a[(k + i) % NR + 1] }' "$TMP/mind" > "$TMP/turn" && mv -f "$TMP/turn" "$TMP/mind"
+  fi
+  while IFS= read -r _r <&3; do
+    repo_name_ok "$_r" || continue
+    launcher_repo_live "$_r" && continue
+    launcher_blocked "$_r" && continue
+    while IFS= read -r _par <&4; do
+      _c="$_par${_r#*/}"
+      [ -e "$_c/.git" ] || continue
+      # both checked here, before any add: a main checkout (not a worktree) of that very repo
+      if [ ! -d "$_c/.git" ]; then find_note "Not added $_r: $_c is a worktree, not a main checkout"; continue; fi
+      # an empty .git makes git answer for the parent, and core.worktree points elsewhere: the folder added must be the one checked
+      _top=$(git -C "$_c" rev-parse --show-toplevel 2>/dev/null)
+      if [ -z "$_top" ] || [ ! "$_top" -ef "$_c" ]; then find_note "Not added $_r: $_c is not the top of its own checkout"; continue; fi
+      _got=$(repo_of_url "$(git -C "$_c" remote get-url origin 2>/dev/null)" | tr 'A-Z' 'a-z')
+      if [ "$_got" != "$_r" ]; then find_note "Not added $_r: the origin of $_c is not that repo"; continue; fi
+      # YM2.8: the poll carries 50 repos (FS4)
+      if [ "$(launcher_live_count)" -ge 50 ]; then find_note "Not adding repos: launcher-repos already lists 50 repos"; continue; fi
+      # its own subshell, so that a die stops this candidate only, and the lock is held for this add only
+      if _out=$( ( HELD_LOCK=; trap 'lock_release' EXIT; trap 'exit 130' HUP INT TERM
+          launcher_lock || exit 0
+          launcher_repo_live "$_r" && exit 0
+          launcher_blocked "$_r" && exit 0
+          [ "$(launcher_live_count)" -lt 50 ] || exit 0
+          launcher_add_locked "$_r" "$_c" ) 2>&1 ); then
+        [ -z "$_out" ] || printf '%s\n' "$_out"
+      else find_note "Not added $_r ($_c): ${_out#mind-checkin: }"; fi
+      launcher_repo_live "$_r" && break
+    done 4< "$TMP/parents"
+    [ "$(now)" -lt "$_end" ] || { _stopped=$_r; break; }
+  done 3< "$TMP/mind"
+  mkdir -p "$dir/launcher" || return 0
+  if [ -n "$_stopped" ]; then # a part look keeps the other repos' notes too
+    wr "$dir/launcher/find-after" "$_stopped"
+    cat "$dir/launcher/find-notes" 2>/dev/null >> "$TMP/notes"; sort -u "$TMP/notes" -o "$TMP/notes"
+  else rm -f "$dir/launcher/find-after"; fi
+  if [ -s "$TMP/notes" ]; then cp "$TMP/notes" "$dir/launcher/find-notes"
+  else rm -f "$dir/launcher/find-notes"; fi
   return 0
 }
 
@@ -2479,6 +2569,11 @@ cmd_launcher() {
       if [ -z "$_p" ]; then _p=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a checkout, or give a path"; fi
       if [ -z "$_r" ]; then _r=$(repo_of_url "$(git -C "$_p" remote get-url origin 2>/dev/null)"); [ -n "$_r" ] || die "give owner/name"; fi
       launcher_add "$_r" "$_p" ;;
+    find)
+      [ "$#" = 1 ] || die "usage: mind-checkin launcher find ORIGIN"
+      _fo=$(origin_of "$1")
+      origin_ok "$_fo" || die "not a Mind origin: $1"
+      launcher_find "$_fo" ;;
     auto-add)
       [ "$#" = 1 ] || die "usage: mind-checkin launcher auto-add on|off"
       case $1 in
@@ -2491,13 +2586,14 @@ cmd_launcher() {
     remove)
       [ -n "${1:-}" ] || die "give owner/name"
       repo_name_ok "$1" || die "the repo must look like owner/name"
-      [ -f "$(repos_file)" ] || die "no repos are listed"
-      ( HELD_LOCK=; trap 'lock_release' EXIT
+      # YM4: the name is blocked too, listed or not, so that MO8 and `find` do not bring it back
+      ( HELD_LOCK=; trap 'lock_release' EXIT; trap 'exit 130' HUP INT TERM
         launcher_lock || die "launcher-repos is busy; try again"
-        awk -F"$TAB" -v r="$1" 'tolower($1) != tolower(r)' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)" ) || exit 1
+        launcher_block "$1"
+        [ ! -f "$(repos_file)" ] || { awk -F"$TAB" -v r="$1" 'tolower($1) != tolower(r)' "$(repos_file)" > "$(repos_file).tmp.$$" && mv -f "$(repos_file).tmp.$$" "$(repos_file)"; } ) || exit 1
       printf 'Removed %s\n' "$1" ;;
     test) launcher_test "$@" ;;
-    *) die "usage: mind-checkin launcher add [owner/name] [path] | auto-add on|off | list | remove owner/name | test [--mode bg|code-mode]" ;;
+    *) die "usage: mind-checkin launcher add [owner/name] [path] | auto-add on|off | list | remove owner/name | find ORIGIN | test [--mode bg|code-mode]" ;;
   esac
 }
 
@@ -2639,7 +2735,7 @@ launcher_agent() { # $1 = --url's value, if any; $2 = 1 for --no-auto-update
   # Seed the repo list with the checkout this runs in, when there is one (setup does this itself, MO4 step 4, with the main worktree).
   if [ -z "$SETUP" ] && launcher_auto_enabled && _top=$(git rev-parse --show-toplevel 2>/dev/null); then
     _r=$(repo_of_url "$(git remote get-url origin 2>/dev/null)")
-    if [ -n "$_r" ]; then ( launcher_add "$_r" "$_top" ) || :; fi
+    if [ -n "$_r" ] && ! launcher_blocked "$_r"; then ( launcher_add "$_r" "$_top" ) || :; fi
   fi
   mkdir -p "$(plist_dir)" "$HOME/.cache/mind/launch-locks" || die "cannot write the agent folder"
   _pf="$(plist_dir)/$LABEL.plist"
@@ -2833,6 +2929,7 @@ stp_launcher() {
     _r=$(repo_of_url "$(git -C "$_main" remote get-url origin 2>/dev/null)")
     if [ -z "$_r" ]; then stp_say skipped "launcher repo" "the origin of $_main is not a GitHub repo"
     elif ! grep -qixF -- "$_r" "$(odir "$_o")/repos" 2>/dev/null; then stp_say skipped "launcher repo" "$_r is not one of this Mind's repos"
+    elif launcher_blocked "$_r"; then stp_say skipped "launcher repo" "$_r was removed here; put it back with: $dir/bin/mind-checkin launcher add $_r $_main"
     elif [ -s "$(repos_file)" ] && awk -F"$TAB" -v r="$_r" 'tolower($1) == tolower(r) { f = 1 } END { exit !f }' "$(repos_file)"; then stp_say ok "launcher repo" "$_r is already listed"
     elif ( launcher_add "$_r" "$_main" ) >/dev/null 2>&1; then stp_say ok "launcher repo" "added $_r -> $_main"
     else stp_say '!!' "launcher repo" "could not add $_r"; stp_next "$dir/bin/mind-checkin launcher add $_r $_main"; fi
@@ -3456,5 +3553,5 @@ case $cmd in
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | release-verify DIR | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|find|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | release-verify DIR | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac

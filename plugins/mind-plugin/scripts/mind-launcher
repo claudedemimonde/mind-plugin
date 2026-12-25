@@ -61,7 +61,9 @@
 #    script never fetches or runs fetched code. The restart still happens only at LU6's quiet points. A bad or old U line is logged and ignored (not bad-launch).
 #    `--selfcheck` prints LAUNCHER_V and exits 0 without touching anything (mind-checkin runs it on the new file before installing it).
 #    LU14: three exits within CRASH_WINDOW seconds of start in a row roll the files back once (`mind-checkin self-update --rollback`).
-#  - The repo is looked up in ~/.config/mind/launcher-repos (written by the person); a repo not in it is `no-repo`.
+#  - The repo is looked up in ~/.config/mind/launcher-repos (written by the person, by MO8 and by `find`); a repo not in it is `no-repo`.
+#  - YM2: at version 23, before a poll and at most once per 60 s, `mind-checkin launcher find <origin>` adds this Mind's repos that sit next to a
+#    listed checkout. The poll says `find-repo` in `can` only while the last look exited 0. Folders stay on this Mac: the poll carries names only.
 #  - The token never appears in a process argument (curl reads it from stdin).
 #  - claude's own output is never sent to the Mind: only the session id (checked) and a fixed error code.
 umask 077
@@ -79,7 +81,8 @@ NL='
 # v20: PN16 signed releases (self-update checks release-manifest.sig against the keys already in bin).
 # v21: PT104 build prompt: criteria of a linked PRD (mustMeet) are binding, proved with forSpec, and a job's why names this PRD.
 # v22: GL36 a Ghostty session's terminal is focused by its tty, and resumed in a new Ghostty window.
-LAUNCHER_V=22
+# v23: YM2 finds the Mind's repos next to the listed checkouts; says `find-repo`.
+LAUNCHER_V=23
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
@@ -211,10 +214,11 @@ mode_ok() { case $1 in bg|code-mode) return 0 ;; esac; return 1; } # FO7: the fi
 ivmode_ok() { case $1 in terminal|code-mode) return 0 ;; esac; return 1; } # IV7/IV8: an investigation always opens a Terminal window
 attempt_ok() { case $1 in 1|2|3) return 0 ;; esac; return 1; } # IV8: attempt 1-3
 
-# repos_list: valid "owner/name" of the repo file, at most 50.
+# repos_list: valid "owner/name" of the repo file, at most 50. Only lines whose folder is there now, as `find` counts them (YM2.8).
 repos_list() {
   [ -f "$dir/launcher-repos" ] || return 0
-  while IFS=$TAB read -r _r _p _x; do
+  while IFS=$TAB read -r _r _p _x || [ -n "$_r" ]; do
+    case $_p in /*) [ -d "$_p" ] || continue ;; *) continue ;; esac
     repo_ok "$_r" && printf '%s\n' "$_r"
   done < "$dir/launcher-repos" | head -n 50
 }
@@ -983,6 +987,21 @@ handle_focus() {
   rm -f "$BODYF" "$BODYF.out" "$BODYF.rc" "$BODYF.rc.tmp" 2>/dev/null # one press leaves nothing behind in $T
 }
 
+# find_repos (YM2): `find` exits 0 when it looked, 3 when auto-add is off; an older mind-checkin has no such command. Its lines (a repo added, with its
+# folder, or refused) go to this log only. It is stopped after 20 s, and nothing it does ends the loop or changes the poll but `find-repo`.
+FIND_AT=0
+CANFIND=
+find_repos() {
+  _now=$(date +%s)
+  [ $((_now - FIND_AT)) -ge 60 ] || return 0
+  FIND_AT=$_now
+  FDEAD=$((_now + 20))
+  run_limited sh "$here/mind-checkin" launcher find "$ORIGIN"
+  CANFIND=
+  case $FRC in 0) CANFIND=1 ;; 124) log "looking for repos took too long; stopped" ;; *) return 0 ;; esac
+  while IFS= read -r _fl; do [ -z "$_fl" ] || log "$_fl"; done < "$FOUT"
+}
+
 # ---------------------------------------------------------------- loop
 
 bo=0
@@ -998,6 +1017,7 @@ while :; do
   case $TOKEN in ''|*[!A-Za-z0-9_.-]*)
     log "no usable token"; [ -z "$ONCE" ] || exit 0
     sleep 60; continue ;; esac
+  find_repos # YM2: before the list below is read, so a repo found now is in this poll
   # PN11: leave the repo list out only when this Mind has advertised private_poll (recorded per origin). A pin or an auto-add choice never decides it:
   # a Mind that still requires repos answers HTTP 400 without them.
   repo_field=
@@ -1010,6 +1030,7 @@ while :; do
   # PN4: a pinned computer says `pinned`, never `update`, so the Mind sends no U line; one [ -f ] per poll.
   if [ -f "$dir/bin/.pin" ]; then cans="$cans,${q}pinned${q}"
   elif [ -z "${MIND_LAUNCHER_NO_UPDATE:-}" ]; then cans="$cans,${q}update${q}"; fi # LU12: the kill switch takes `update` out, so the Mind shows the manual line
+  [ -z "$CANFIND" ] || cans="$cans,${q}find-repo${q}" # YM2.7
   body="{${q}machine${q}:${q}$mid${q},${q}name${q}:${q}$mname${q},${repo_field}${q}can${q}:[$cans],${q}v${q}:$LAUNCHER_V}"
   api "$ORIGIN/api/v1/launcher/poll?wait=$WAIT" "$body" $((WAIT + 8))
   if [ "$CODE" != 200 ]; then
