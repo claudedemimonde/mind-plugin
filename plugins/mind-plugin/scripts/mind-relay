@@ -797,7 +797,7 @@ parse_body() {
             _h=$(printf '%s' "$_h" | tr -d '\r')
             _ok=1
             case $_c in feature|test|experiment) ;; *) _ok=0 ;; esac
-            case $_d in done|failed|cancelled|PASS|FAIL|BLOCKED|BETTER|WORSE|SAME|INCONCLUSIVE|MIXED) ;; *) _ok=0 ;; esac
+            case $_d in done|failed|cancelled|PASS|FAIL|BLOCKED|BETTER|WORSE|SAME|INCONCLUSIVE|MIXED|"waiting for proof"|"proof failed") ;; *) _ok=0 ;; esac
             for _x in "$_e" "$_f" "$_g"; do
               case $_x in -) ;; \"*\") [ ${#_x} -ge 2 ] && [ ${#_x} -le 2200 ] || _ok=0 ;; *) _ok=0 ;; esac
             done
@@ -1481,7 +1481,7 @@ take_jobs() {
   _tn=$(date +%s)
   while IFS=$TAB read -r _i _kind _out _lab _url _rea _spend; do
     awk -F"$TAB" -v id="$_i" '$1 == id { f = 1 } END { exit !f }' "$jendedf" && continue
-    case $_out in FAIL|BLOCKED|failed) _fl=u ;; cancelled) _fl=c ;; done|PASS) _fl=q ;; *) _fl=p ;; esac
+    case $_out in FAIL|BLOCKED|failed|"proof failed") _fl=u ;; cancelled) _fl=c ;; done|PASS|"waiting for proof") _fl=q ;; *) _fl=p ;; esac
     if [ "$_kind" = plain ]; then
       _line="job $_i ended: $_out; read it with get_job"
     else
@@ -1491,9 +1491,9 @@ take_jobs() {
       [ "$_rea" = - ] || _line="$_line; reason $_rea"
       [ "$_spend" = - ] || _line="$_line; spend USD $_spend"
     fi
-    # JO6: a done result with a PR link is followed after it posts (R, not D).
+    # JO6: a done result with a PR link (its proof may still be pending) is followed after it posts (R, not D).
     _pr=0
-    if [ "$_kind" != plain ] && [ "$_out" = done ]; then case $_url in */pull/[0-9]*) _pr=1 ;; esac; fi
+    if [ "$_kind" != plain ]; then case $_out in done|"waiting for proof") case $_url in */pull/[0-9]*) _pr=1 ;; esac ;; esac; fi
     printf '%s\t%s\t%s\t%s\t%s\n' "$_i" "$_fl" "$_tn" "$_line" "$_pr" >> "$jendedf"
     JPROG=1
   done < "$T/jres"
