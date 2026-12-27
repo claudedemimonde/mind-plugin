@@ -343,7 +343,7 @@ Other people and sessions work on the PRD too. Just before each write, call `get
 | Change | Tool |
 |---|---|
 | `oracle`, `proofPlan`, `soThat`, `step`, `requirementIds` or `boundTest` of one criterion | `edit_criterion`. Its reply says whether the edit made a new version that must be approved again |
-| New words in a criterion | `propose_criterion_change`. A person must accept it and also approve the new version (the app can do both at once): tell them |
+| New words in a criterion | `propose_criterion_change`. A person must accept it and also approve the new version (the app can do both at once): tell them. The tool takes no `proofPlan`, and an accepted version can start with none: then it waits on nobody and the app shows nothing to approve. See F5 step 3 |
 | Fill the blank texts of a criterion that nobody has weighed in on, or set `pendingOn` | `submit_spec` with `onlyCriteria: true` and only those criteria |
 | A new criterion | `add_criterion` |
 | A criterion that must go | `remove_criterion` with the reason |
@@ -359,12 +359,13 @@ Other people and sessions work on the PRD too. Just before each write, call `get
 
 1. Do the "Enough" check of Phase 6 (the fresh `Explore` subagent) on the criteria that are not approved yet and the ones that you changed. Skip it when the only gap was an approval. Close what it finds through F3. Do not write "Buildable check: done" into a PRD that has no `R-choice`.
 2. Call `get_spec` again. Compare the live criterion ids with the F1 list: each id is still there and has no new `removal`, unless the developer agreed to remove it. When one is gone by mistake, tell the developer at once and send it again with `onlyCriteria`, the same id and the same texts. Do not use `add_criterion` for this: it makes a new id and loses the history.
-3. Go through the F2 table again on this fresh copy. Ready means that no row stops an approval or the sign-off, except steps that only people can do in the app. List those steps.
-4. Tell the developer the result:
+3. After each accepted proposal, call `get_spec` again. When `needs` of that criterion names `proofPlan`, draft one from its `oracle`, show it, and set it with `edit_criterion` after a yes. Then `waitingOn` must name the approver. Only now ask that person to approve.
+4. Go through the F2 table again on this fresh copy. Ready means that no row stops an approval or the sign-off, except steps that only people can do in the app. List those steps.
+5. Tell the developer the result:
    - **Ready**, or **Not ready yet** with what is left. An open proposal that waits for a person is such a step: name the person.
    - What you changed, one line each.
    - What only people can do in the app, with names: choose the approval flow, accept a proposal, answer a blocking question, agree to the context fields and the journey, approve each criterion, sign off.
    - The link (`url`).
-5. When `prdStage` is `ice`, ask: "Shall I move it to In review? That notifies the reviewers." Call `move_spec_to_review` only on a yes.
+6. When `prdStage` is `ice`, ask: "Shall I move it to In review? That notifies the reviewers." Call `move_spec_to_review` only on a yes.
 
 In `--dry-run`, do F1, F2 and the drafts of F3, then print the F5 result and the skipped calls in the chat, and write nothing to Mind. Write no `submit_spec` file: that is for a new pitch.
