@@ -14,7 +14,7 @@ This skill is general. Every fact about the project (which Mind, the key prefix,
 2. **Mind.** Use the Mind that `MIND_URL` serves. When `list_minds` shows several, ask which one, once. Take the Mind from the config file's `mind` when it is set. Never take the Mind from a profile. Call `get_guide` once. The Mind's tools need the Mind's connection (the plugin or the connect line). When they are not there, stop at the first Mind call and say so.
 3. **SpecProfile.** Call `get_spec_profile({ mindId, repo })` with the id of the Mind from item 2 (from `list_minds`) and the repo's `owner/name` (from `git remote get-url origin`, without `.git`). When the developer names a project, call it with `{ mindId, name }` instead. It returns `{ profile, resolved }`. Use `resolved`: the server has already merged `extends` into it (a child's scalars win, and a child's `lenses` or `sources` replace the parent's). Both are `null` when there is no profile; that is normal. When the tool is missing or fails, treat it as no profile and say so in one line. `resolved` holds: `name`, `keyPrefix`, `ownerSub`, `repos`, `extends`, `lenses` (each `{ name, question }`), `sources` (each `{ source, useFor }`), `notes`, `builderNote`, `issueTracker` (`{ kind, team }` or `null`). Keep `profile.revision` for item 7.
 4. **Defaults** for what the profile does not give:
-   - `owner`: the Mind's default owner, never the person running the skill. Find the sub with `check_people`. When the profile has `ownerSub`, use it.
+   - `owner`: the Mind's default owner, never the person running the skill. When the profile has `ownerSub`, use it. With only an email, use the email: `ownerSub` of `raise_decision` takes both (`check_people` says whether that email can sign in, and never gives a sub).
    - `baseline`: the file at the profile's `baseline` when the file exists. Otherwise the criteria from `list_baselines`.
    - `keyPrefix`: derive it from the repo name by this fixed rule. Take the part after the `/`, uppercase it, remove every character that is not `A`–`Z` or `0`–`9`, put `R` in front when it starts with a digit, use `REPO` when nothing is left, cut to 10 characters, then add `-PRD`. Show the result before the first submit. The table is pinned by a test.
 
@@ -51,7 +51,7 @@ This skill is general. Every fact about the project (which Mind, the key prefix,
 - `/pitch resume <KEY>-NNNN`: go on with your own half-made pitch. See "Resume" at the end.
 - `/pitch finish <KEY>-NNNN`: make any PRD ready for approval, also one that this skill did not write. See "Finish" at the end. A key with no other word (`/pitch <KEY>-NNNN`) means the same.
 - `--dry-run`: a test or a preview. It changes these steps:
-  - Call Mind read tools as usual (`list_minds`, `get_guide`, `list_specs`, `get_spec`, `list_decisions`, `search_nodes`, `check_people`).
+  - Call Mind read tools as usual (`list_minds`, `get_guide`, `get_spec_profile`, `list_baselines`, `list_specs`, `get_spec`, `list_spec_entries`, `list_decisions`, `get_decision`, `search_nodes`, `check_people`).
   - Call NO Mind write tool. This includes `submit_spec`, `raise_decision`, `request_work` and every `create_`, `update_`, `set_`, `link_` and `delete_` tool. Print the arguments of each call that you skip.
   - Write the full `submit_spec` argument object (`mindId`, `key`, `spec`, `suggestedFlow`, `needIds`) to `$CLAUDE_JOB_DIR/tmp/pitch-<slug>.json`. When `CLAUDE_JOB_DIR` is not set, use `~/.cache/pitch/pitch-<slug>.json`. `<slug>` uses only lowercase letters, digits and `-`. Print the path.
   - On a route that stops (Tweak, Conflict), write a file with `route`, the quoted design line and the skipped call instead.
@@ -67,7 +67,7 @@ This skill is general. Every fact about the project (which Mind, the key prefix,
 6. Do not change the product's code, flags or live system. This skill writes only to Mind (and to a file in dry-run).
 7. Use the Mind from Step 0. Find its id and its project map id with `list_minds`. When `list_minds` does not show a Mind, stop with one line.
 8. Every subagent prompt includes this line: "Do not call a Mind write tool. Do not edit a file. Do not run git."
-9. The owner is the profile's owner from Step 0. Use its sub (find it with `check_people` when you have only a name or an email).
+9. The owner is the profile's owner from Step 0. Use its sub, or the email when you have no sub.
 
 ## Phase 1: Listen
 
@@ -271,20 +271,33 @@ The goal: when a reviewer opens the PRD, nothing stops them from approving it. Y
 
 ### F1. Read
 
-1. Do Step 0. Take the PRD from the key that the developer gave. With no key, call `list_specs` and ask which one.
-2. Call `get_spec` with `detail: "full"`, and `list_spec_entries` with `limit: 200` and `kinds: ["comment", "proposal", "position", "field_draft"]`. Keep the list of live criterion ids, each with its current version: F5 compares against it.
-3. Stop with one line when the PRD is archived, or when it is approved and has no gap.
-4. When the PRD has no journey or no criteria, it is still a pitch. Do Phases 3 to 5 for the missing part, then come back to F2.
-5. Run 3a and 3b of Phase 2 on the PRD's own subject. The repo can have changed since the PRD was written.
+1. Do Step 0, but keep only the Mind, the repo, the owner, the design paths and `notes`: the key prefix, the lenses and the offer to save are for a new pitch. Take the PRD from the key that the developer gave. With no key, call `list_specs` and ask which one.
+2. Find the PRD (this replaces the question in Step 0 about which Mind). When `list_minds` shows several Minds, call `get_spec` with the key in each one and take the Mind that has it. Ask only when two have it. Pass that `mindId` with every decision number too.
+3. Call `get_spec` with `detail: "summary"`. A field that is null or false can be absent, but `needsSoThat` and `proofPlan` are never in a summary. So read them for every criterion that is not approved: call `get_spec` with those `criterionIds`. That call sends the rest of the PRD along each time, so ask for them all in one call. Do not read the whole PRD with `"full"`: it can be more than twice as long. When a reply is saved to a file, read it with `jq`, a part at a time. Skip criteria with `removed: true` from here on. Keep the list of live criterion ids, each with its current version: F5 compares against it.
+4. Call `list_spec_entries` with `limit: 200` and `kinds: ["comment", "proposal", "position", "field_draft"]`. It gives only the newest 200. When you get 200 back, older ones are missing: call it again with `criterionId` for each criterion that is not approved, has `openProposals` above 0, or has `objected` true. Skip approved criteria with only comments, and say so in the result. For older comments on the whole PRD, call it once with only `kinds: ["comment"]`.
+5. Stop with one line when the PRD is archived.
+6. When the PRD has no journey or no criteria, it is still a pitch. Do Phases 3 to 5 for the missing part, then come back to F2.
+7. Run 3a and 3b of Phase 2 on the PRD's own subject. The repo can have changed since the PRD was written. You find the branches and pull requests for them, with git and the host's CLI. Replace "Do not run git" in Rule 8 with "Run no git command that changes anything", and add this to their prompts:
+   - Look first at the criteria that are not approved yet and at the ones that share a number or a rule with them. When most criteria are approved, only scan the others for numbers that differ from the repo.
+   - Read the remote's branches, not the local checkout, which can be old. Work in progress can sit on a branch that is not merged: search the pull requests in every state (open, merged) for the PRD key and for the subject, and see which branch they merge into. Read the code on that branch, not only the titles. Say "missing" or "not built" only after a look there, and name the branches.
+   - Report what is already built, and each open question of the PRD that the repo or a decision already answers.
+   - Open each decision that a criterion without approval names (D-n), and the ones on the subject that were decided after the PRD was last approved.
+   - Search the Mind with one or two words at a time. An empty reply proves nothing: try another word.
+   - Give a file and line, a decision number or a criterion id for each finding. Mark what is read and what is a guess.
+8. Open the source of each finding yourself before it goes into the F2 table. Drop the ones that do not hold. Do this most of all for "missing" and "contradicts".
 
 ### F2. List the gaps
 
-Print one table: the gap, where it is, and who can close it (you, the developer, or a named person). Check each row:
+Start with one line: how many criteria are approved, and what stops the rest. Then print one table: the gap, where it is, and who can close it (you, the developer, or a named person). Put what stops an approval first, then what stops the sign-off, then the rest. Group criteria that have the same gap in one row. Check each row:
 
 | Gap | Where `get_spec` shows it |
 |---|---|
 | A field nobody has written | `missing` |
 | A criterion that cannot be approved yet | its `needs` (texts, `step`, `oracle`, `proofPlan`), `needsSoThat` |
+| Never approved | `approvedV` is null (with `criterionIds`: `approved` is null). `waitingOn` names who, but it is empty until `needs` is empty |
+| A new version waits for approval | `approvedV` is a number and is not `current.v`. The other fields can all look clean. `changedSinceApproved` shows changed fields; compare the texts of `current` and `approved` yourself |
+| The sign-off is out of date | `signOff.stale` is true. It must be signed again after the last approval |
+| A check that says nothing | `oracle.scope` is empty: `needs` does not show this |
 | A number that waits on a decision | `pendingOn`. The text "update after D-n" means it is decided: propose the new number |
 | A criterion that no reviewer covers | `unreviewable` |
 | No approver chosen | `flow` is null, or none of its steps is an approver. When `flow.auto` is true, nobody chose it: ask the developer whether it is right |
@@ -292,31 +305,45 @@ Print one table: the gap, where it is, and who can close it (you, the developer,
 | A linked PRD is not ready | `mustMeetLinks`: a `state` that is not `ok` |
 | A removal waits for its reviewers | the criterion's `removal` |
 | A blocking question | `questions` with `blocking` true and no `resolved` |
-| An open proposal or an objection | `openProposals`, `objected`; the text is in the entries |
+| An open proposal or an objection | `openProposals`, `objected`; the text is in `openProposal.texts` or in the entries (`position` for an objection). Check whether its number is already in the repo, and what else goes stale when it is accepted: the `oracle`, the `proofPlan`, a requirement, another criterion |
 | A comment that asks for a change and has no answer | the entries |
-| An open hole | `holes` |
-| A weak criterion | your own check against "Criteria rules": vague words, a number with no unit, a test nobody could write, two criteria that disagree |
+| An open hole | `holes`. Name `step_empty`. Leave out `requirement_unchecked` for a requirement that is no promise to check (the press release, no-gos, later, choices), and what repeats a blocking question |
+| A weak criterion | your own check against "Criteria rules": vague words, a number with no unit, a test nobody could write, two criteria that disagree, also with a criterion of a linked or parent PRD. Check every criterion that is not approved. On an approved one, name only a contradiction. An old `oracle.kind` word is no gap |
 | A clash with the repo or with a decided decision | the 3a and 3b findings |
+| Text that is out of date | the 3a findings: the thing is built already, with another number, file or flag name |
+| A question that facts already answer | `questions` with no `resolved`, next to the 3a and 3b findings |
+
+`prdStage` says where the PRD is on the page; `phase` can say something else. When no row applies, say so in one line and stop.
 
 The count of 5 to 12 criteria is for a new pitch. Never cut a criterion of an existing PRD to reach it.
 
 ### F3. Close them
 
-Start with what stops approval. Then do the weak criteria.
+Start with what stops approval. Then do the weak criteria. A gap on an approved criterion does not stop anything: offer it last, and say that a fix can ask its reviewers to approve again.
 
 1. **You can close it from facts** (the PRD, the repo, a decided decision): draft the fix. Never invent the journey, a number or a person's answer.
 2. **Only the developer knows:** ask one question at a time, with your proposed answer. "skip" leaves the gap in the F5 list.
 3. **Another person must decide:** use `raise_decision` with that person as `ownerSub`, and set `pendingOn` on the criterion whose number waits.
 4. Show the drafts together, old text next to new text. Write them after the developer says yes. When `soloAuthor.active` is true, say first that what you write may be approved automatically, because it counts as that person's own work.
+5. **New words can break the check.** When you change a rule or a number, read the `oracle` and `proofPlan` of that criterion, and the other criteria that name the same number. Draft those fixes in the same go. The same goes for an open proposal that someone is about to accept.
+6. **When the only gap is an approval,** draft nothing. Say in one or two sentences what changed since the approved version, whether it holds against the repo, and what you recommend.
+7. **A question that facts already answer:** put the answer and its source in a comment on the PRD, and name the person who can close the question. Do not close it yourself.
 
 Never make a gap look closed: do not set `blocking` to false, drop a question, or remove a criterion only to clear the list.
 
 ### F4. Write with the smallest tool
 
+Other people and sessions work on the PRD too. Just before each write, call `get_spec` with that `criterionIds` and compare it with what the developer saw:
+
+- Compare every field that you send, not only the version: `step`, `oracle` and `proofPlan` can change with no new version.
+- Nothing that you send has changed: write, with the version that you just read (`forVersion`, `expected`). When the version is newer, say so.
+- A field that you send has changed: stop, show the new text, and ask again. A yes counts only for the text that the developer saw.
+- An open proposal is there already: when it makes the same change, do not add a second one. When it makes another change, tell the developer first: accepting one proposal closes the others on that criterion.
+
 | Change | Tool |
 |---|---|
-| `oracle`, `proofPlan`, `soThat`, `step`, `requirementIds` or `boundTest` of one criterion | `edit_criterion` |
-| New words in a criterion | `propose_criterion_change` (a person accepts it) |
+| `oracle`, `proofPlan`, `soThat`, `step`, `requirementIds` or `boundTest` of one criterion | `edit_criterion`. Its reply says whether the edit made a new version that must be approved again |
+| New words in a criterion | `propose_criterion_change`. A person must accept it and also approve the new version (the app can do both at once): tell them |
 | Fill the blank texts of a criterion that nobody has weighed in on, or set `pendingOn` | `submit_spec` with `onlyCriteria: true` and only those criteria |
 | A new criterion | `add_criterion` |
 | A criterion that must go | `remove_criterion` with the reason |
@@ -330,7 +357,7 @@ Never make a gap look closed: do not set `blocking` to false, drop a question, o
 
 ### F5. Prove it is ready
 
-1. Do the "Enough" check of Phase 6 (the fresh `Explore` subagent) on the criteria that are not approved yet. Close what it finds through F3. Do not write "Buildable check: done" into a PRD that has no `R-choice`.
+1. Do the "Enough" check of Phase 6 (the fresh `Explore` subagent) on the criteria that are not approved yet and the ones that you changed. Skip it when the only gap was an approval. Close what it finds through F3. Do not write "Buildable check: done" into a PRD that has no `R-choice`.
 2. Call `get_spec` again. Compare the live criterion ids with the F1 list: each id is still there and has no new `removal`, unless the developer agreed to remove it. When one is gone by mistake, tell the developer at once and send it again with `onlyCriteria`, the same id and the same texts. Do not use `add_criterion` for this: it makes a new id and loses the history.
 3. Go through the F2 table again on this fresh copy. Ready means that no row stops an approval or the sign-off, except steps that only people can do in the app. List those steps.
 4. Tell the developer the result:
@@ -340,4 +367,4 @@ Never make a gap look closed: do not set `blocking` to false, drop a question, o
    - The link (`url`).
 5. When `prdStage` is `ice`, ask: "Shall I move it to In review? That notifies the reviewers." Call `move_spec_to_review` only on a yes.
 
-In `--dry-run`, do F1 and F2, print the drafts and the skipped calls, and write nothing to Mind.
+In `--dry-run`, do F1, F2 and the drafts of F3, then print the F5 result and the skipped calls in the chat, and write nothing to Mind. Write no `submit_spec` file: that is for a new pitch.
