@@ -1,7 +1,7 @@
 ---
 name: pitch
-description: Use when a developer has an idea for a feature, a mode, a mechanic or a change. Triggers - "/pitch", "I have an idea", "pitch an idea", "write a PRD for", "turn this into a PRD", "resume pitch <KEY>-NNNN". The skill researches the repo and the web. It brainstorms and attacks the idea with the developer. It then stores a PRD in Mind. The few acceptance criteria of the PRD let a Claude session build the feature.
-argument-hint: "[idea text] [--dry-run] | resume <KEY>-NNNN"
+description: Use when a developer has an idea for a feature, a mode, a mechanic or a change. Triggers - "/pitch", "I have an idea", "pitch an idea", "write a PRD for", "turn this into a PRD", "resume pitch <KEY>-NNNN". Use it also when a PRD exists and must become ready for approval. Triggers - "/pitch finish <KEY>-NNNN", "finish this PRD", "get <KEY>-NNNN ready for approval", "what is missing in <KEY>-NNNN". The skill researches the repo and the web. It brainstorms and attacks the idea with the developer. It then stores a PRD in Mind. The few acceptance criteria of the PRD let a Claude session build the feature.
+argument-hint: "[idea text] [--dry-run] | resume <KEY>-NNNN | finish <KEY>-NNNN"
 ---
 
 # /pitch: an idea becomes a buildable PRD in Mind
@@ -48,7 +48,8 @@ This skill is general. Every fact about the project (which Mind, the key prefix,
 ## Modes
 
 - `/pitch <idea>`: a new pitch.
-- `/pitch resume <KEY>-NNNN`: see "Resume" at the end.
+- `/pitch resume <KEY>-NNNN`: go on with your own half-made pitch. See "Resume" at the end.
+- `/pitch finish <KEY>-NNNN`: make any PRD ready for approval, also one that this skill did not write. See "Finish" at the end. A key with no other word (`/pitch <KEY>-NNNN`) means the same.
 - `--dry-run`: a test or a preview. It changes these steps:
   - Call Mind read tools as usual (`list_minds`, `get_guide`, `list_specs`, `get_spec`, `list_decisions`, `search_nodes`, `check_people`).
   - Call NO Mind write tool. This includes `submit_spec`, `raise_decision`, `request_work` and every `create_`, `update_`, `set_`, `link_` and `delete_` tool. Print the arguments of each call that you skip.
@@ -251,7 +252,7 @@ Use the profile's `lenses` (each `{ name, question }`) when it has them. Otherwi
 
 ## Resume
 
-1. Call `get_spec` on the key.
+1. Call `get_spec` on the key. When a person has commented, proposed, objected or approved, use "Finish" instead: from then on the PRD is shared work. The next `sourceVersion` is the stored one plus 1.
 2. Run 3a again. The repo can change between sessions, so the conflict check runs again.
 3. Count only the criteria that Mind does not mark removed.
 4. Continue at the first row that matches:
@@ -264,3 +265,79 @@ Use the profile's `lenses` (each `{ name, question }`) when it has them. Otherwi
 | Open questions, but no journey | Phase 5 |
 | `R-press` only | Phase 3 |
 
+## Finish
+
+The goal: when a reviewer opens the PRD, nothing stops them from approving it. You close the gaps. People approve.
+
+### F1. Read
+
+1. Do Step 0. Take the PRD from the key that the developer gave. With no key, call `list_specs` and ask which one.
+2. Call `get_spec` with `detail: "full"`, and `list_spec_entries` with `limit: 200` and `kinds: ["comment", "proposal", "position", "field_draft"]`. Keep the list of live criterion ids, each with its current version: F5 compares against it.
+3. Stop with one line when the PRD is archived, or when it is approved and has no gap.
+4. When the PRD has no journey or no criteria, it is still a pitch. Do Phases 3 to 5 for the missing part, then come back to F2.
+5. Run 3a and 3b of Phase 2 on the PRD's own subject. The repo can have changed since the PRD was written.
+
+### F2. List the gaps
+
+Print one table: the gap, where it is, and who can close it (you, the developer, or a named person). Check each row:
+
+| Gap | Where `get_spec` shows it |
+|---|---|
+| A field nobody has written | `missing` |
+| A criterion that cannot be approved yet | its `needs` (texts, `step`, `oracle`, `proofPlan`), `needsSoThat` |
+| A number that waits on a decision | `pendingOn`. The text "update after D-n" means it is decided: propose the new number |
+| A criterion that no reviewer covers | `unreviewable` |
+| No approver chosen | `flow` is null, or none of its steps is an approver. When `flow.auto` is true, nobody chose it: ask the developer whether it is right |
+| The context or the journey is not agreed yet, or a draft waits | `fields`: `state` and `drafts` |
+| A linked PRD is not ready | `mustMeetLinks`: a `state` that is not `ok` |
+| A removal waits for its reviewers | the criterion's `removal` |
+| A blocking question | `questions` with `blocking` true and no `resolved` |
+| An open proposal or an objection | `openProposals`, `objected`; the text is in the entries |
+| A comment that asks for a change and has no answer | the entries |
+| An open hole | `holes` |
+| A weak criterion | your own check against "Criteria rules": vague words, a number with no unit, a test nobody could write, two criteria that disagree |
+| A clash with the repo or with a decided decision | the 3a and 3b findings |
+
+The count of 5 to 12 criteria is for a new pitch. Never cut a criterion of an existing PRD to reach it.
+
+### F3. Close them
+
+Start with what stops approval. Then do the weak criteria.
+
+1. **You can close it from facts** (the PRD, the repo, a decided decision): draft the fix. Never invent the journey, a number or a person's answer.
+2. **Only the developer knows:** ask one question at a time, with your proposed answer. "skip" leaves the gap in the F5 list.
+3. **Another person must decide:** use `raise_decision` with that person as `ownerSub`, and set `pendingOn` on the criterion whose number waits.
+4. Show the drafts together, old text next to new text. Write them after the developer says yes. When `soloAuthor.active` is true, say first that what you write may be approved automatically, because it counts as that person's own work.
+
+Never make a gap look closed: do not set `blocking` to false, drop a question, or remove a criterion only to clear the list.
+
+### F4. Write with the smallest tool
+
+| Change | Tool |
+|---|---|
+| `oracle`, `proofPlan`, `soThat`, `step`, `requirementIds` or `boundTest` of one criterion | `edit_criterion` |
+| New words in a criterion | `propose_criterion_change` (a person accepts it) |
+| Fill the blank texts of a criterion that nobody has weighed in on, or set `pendingOn` | `submit_spec` with `onlyCriteria: true` and only those criteria |
+| A new criterion | `add_criterion` |
+| A criterion that must go | `remove_criterion` with the reason |
+| An answer to a comment | `comment_on_criterion` |
+| `context`, `journey`, `requirements` or `questions` | a full `submit_spec`, see below |
+
+- With `onlyCriteria`, send each criterion complete: `id`, all four current texts, `step`, `requirementIds`, `oracle`, `review` and `reviewReason`. A field you leave out can be blanked. It cannot be combined with `dryRun`.
+- Some tools work only for an agent of an approver. On a 403, propose changes to the texts or the `oracle` with `propose_criterion_change`. Put any other field in a comment, and name who can apply it.
+- An approved criterion stays as it is. Change it only when the developer says yes to this sentence: "This one is approved. A change means its reviewers approve it again."
+- **A full `submit_spec` replaces the PRD. A criterion you leave out is removed, or gets a removal request when it was approved.** Read `get_spec` again just before it. Send every field, requirement, question and live criterion back unchanged, except your fix, with `sourceVersion` plus 1. Map `criterionId` to `id`, take the texts from `current`, send `pendingOn.decisionId` and the baseline as `id@v`, and leave out null fields. Keep question ids and texts exact, or their answers are lost. Run it with `dryRun: true` first. That does not show removals: compare the ids you send with the live ids yourself. When someone changed the PRD in between, start again from the new text.
+
+### F5. Prove it is ready
+
+1. Do the "Enough" check of Phase 6 (the fresh `Explore` subagent) on the criteria that are not approved yet. Close what it finds through F3. Do not write "Buildable check: done" into a PRD that has no `R-choice`.
+2. Call `get_spec` again. Compare the live criterion ids with the F1 list: each id is still there and has no new `removal`, unless the developer agreed to remove it. When one is gone by mistake, tell the developer at once and send it again with `onlyCriteria`, the same id and the same texts. Do not use `add_criterion` for this: it makes a new id and loses the history.
+3. Go through the F2 table again on this fresh copy. Ready means that no row stops an approval or the sign-off, except steps that only people can do in the app. List those steps.
+4. Tell the developer the result:
+   - **Ready**, or **Not ready yet** with what is left. An open proposal that waits for a person is such a step: name the person.
+   - What you changed, one line each.
+   - What only people can do in the app, with names: choose the approval flow, accept a proposal, answer a blocking question, agree to the context fields and the journey, approve each criterion, sign off.
+   - The link (`url`).
+5. When `prdStage` is `ice`, ask: "Shall I move it to In review? That notifies the reviewers." Call `move_spec_to_review` only on a yes.
+
+In `--dry-run`, do F1 and F2, print the drafts and the skipped calls, and write nothing to Mind.
