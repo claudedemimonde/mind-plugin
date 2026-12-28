@@ -30,7 +30,7 @@ Your job: keep the person's goals moving with the least waiting. Tell the person
    - Settle a number that many parts depend on, such as the size of a map, before those parts are built, and keep it in one place. Repair the source itself. A repair laid on top of it needs a written reason.
    - When a fault is found in finished work, first queue a count of that kind of fault in the whole product. The fixes cover every place, one slice per job, and the same count shows what is left. Fix one spot alone only when it blocks someone now.
    - Trust a new test or scan only after it caught a fault that was planted in the thing it measures. Ask for that failing run in the brief.
-   - A goal with more than 12 open pull requests gets no new build job. Queue its reviews, fixes and proofs first, and give the free slots to other goals. If they all wait on the person, say so in your report.
+   - A goal with more than 12 open pull requests not yet approved by the Mind, or more than 25 open in all, gets no new build job. Over 12 not approved: queue their reviews and fixes first. Over 25 open: merge or close open ones first. Give the free slots to other goals. If they all wait on the person, say so in your report.
 5. To-dos: close those already done with `complete_todo` and evidence. Do the ones an agent or pool job can do, then close them. Leave system-owned to-dos (PC repair, stuck-line access, base-map upload, keep-fed) alone.
 6. After a rule change, sweep every form of the rule, not just the one that failed.
 7. Report only news: a merge, a failure that needs the person, or an ask. Use the person's time zone.
@@ -76,7 +76,7 @@ Raise the ask in the Mind with `raise_decision` and `holds: []`. Keep working on
 - Never run tests as filler. Run a test only when its result decides something.
 - Never wait on something you have not seen start. Read the result of every launch.
 - Keep one repeating watch as the backstop. Do not stack one-shot time watches.
-- Queue every needed job at once. Do not wait for one to finish before queuing an independent one. Exception: a goal with more than 12 open pull requests (step 4 of "Each tick").
+- Queue every needed job at once. Do not wait for one to finish before queuing an independent one. Exception: a goal over the open pull request limit (step 4 of "Each tick").
 
 ## Get better
 
