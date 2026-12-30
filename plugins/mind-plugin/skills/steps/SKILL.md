@@ -25,7 +25,7 @@ Before you write any step:
    - their password, a code from their phone, or any sign-in;
    - a payment, an approval or permission grant (OAuth, app install, terms), anything your safety rules say a person must do;
    - a physical action (a cable, a button on a device, a phone);
-   - a judgment call only they can make (then ask it as a question, with your recommendation).
+   - a judgment call only they can make (then ask it as a question, with your recommendation and how sure you are, 1-99).
 4. **Prepare their steps.** Fill in every value, put commands in one copy-paste block each, put the link in their hands. If a script can turn three of their steps into one, write the script, test it, and give them the one step.
 5. **Never make them wait on your work.** A step that takes you minutes (a build, a pool job, a deploy, a long check) goes to a background agent or a Mind job. Give them their steps now, and say what runs and when you will report it.
 6. **One trip per place.** If their steps, or other open to-dos of theirs, need them at the same place (the same PC, phone, site or settings page), put them together in one visit, in the order they will meet them there.

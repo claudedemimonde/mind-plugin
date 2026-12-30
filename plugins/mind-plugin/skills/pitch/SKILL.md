@@ -243,7 +243,7 @@ Use the profile's `lenses` (each `{ name, question }`) when it has them. Otherwi
    - **How we will know it is done:** the criteria, one line each (id, `says`).
    - **What is still open:** the blocking questions, and who answers each.
    - **Next:** "Open it in Mind's What tab and approve each criterion." Give the link (`url` from the last submit). When the profile's `builderNote` is set, say it in this line too.
-   - When a choice is open, use the decision layout (decision, pros, cons, recommendation, counter-argument).
+   - When a choice is open, use the decision layout (decision, pros, cons, recommendation, counter-argument). Give the recommendation a confidence from 1 to 99.
 
 ## Done means
 

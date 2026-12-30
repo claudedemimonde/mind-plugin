@@ -51,7 +51,7 @@ the house rules and says when something new has been added.
   `current.proposalId` is it), or the criterion's `approved.v` equals `current.v` and `waitingOn` is empty, do not ask: say it is
   done (and when). The same for any item: re-read its state (get_job, gh pr view, list_decisions) right before asking.
   `raise_decision` puts one question with options in front of the person who owns the call. Use
-  plain words and short sentences, name the options, and say what you recommend. Always pass `impact`: `blocked`
+  plain words and short sentences, name the options, and say what you recommend and how sure you are (`confidence`, 1-99: the chance the decider picks it). Always pass `impact`: `blocked`
   (you have nothing else to do; then `report` blocked), `slowed` (you
   carry on with a workaround; say what you do meanwhile in `ifUndecided`) or `nice` (nothing waits). Pass `goalId`:
   the task of the goal you work on, the node of its track or feature (`create_node` makes one if there is none);
