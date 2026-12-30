@@ -35,6 +35,7 @@
 #                                              (LU12: --no-auto-update sets MIND_LAUNCHER_NO_UPDATE=1 in the agent, so the launcher never applies a U line)
 #   mind-checkin launcher add [owner/name] [path] | auto-add on|off | list | remove owner/name | test   the repos a "Fix in a new session" press may use
 #   mind-checkin launcher find ORIGIN          YM2: run by mind-launcher: add that Mind's repos that sit next to a listed checkout (no network; exit 3 = auto-add is off)
+#   mind-checkin routine allow|disallow prompt-audit owner/name   RN3: let this Mac run that routine (or take it back)
 #   mind-checkin login --launcher / logout --launcher / status   cover the launcher sign-in too
 #
 # Security rules, all load-bearing (BT11, BT13, BT15, BT16):
@@ -2560,6 +2561,31 @@ launcher_find() {
   return 0
 }
 
+# RN3: the Mac's half of the consent for a run routine. Only a person runs this; mind-launcher reads the file and nothing from the Mind writes it.
+cmd_routine() {
+  _u="usage: mind-checkin routine allow|disallow prompt-audit owner/name"
+  [ $# -eq 3 ] || die "$_u"
+  case $1 in allow|disallow) ;; *) die "$_u" ;; esac
+  [ "$2" = prompt-audit ] || die "$_u"
+  case $3 in */*) ;; *) die "the repo must look like owner/name" ;; esac
+  repo_name_ok "$3" || die "the repo must look like owner/name"
+  mkdir -p "$dir" || die "cannot write to $dir"
+  _f="$dir/launcher-routines"
+  # The launcher's list lock: two changes at once never put a disallowed pair back.
+  HELD_LOCK=; trap 'lock_release' EXIT; trap 'exit 130' HUP INT TERM
+  launcher_lock || die "another change is running; try again"
+  { [ ! -f "$_f" ] || awk -v p="$2 $3" 'tolower($0) != tolower(p)' "$_f"; } > "$_f.tmp.$$" || die "cannot write $_f"
+  if [ "$1" = allow ]; then
+    [ "$(grep -c . "$_f.tmp.$$")" -lt 20 ] || { rm -f "$_f.tmp.$$"; die "20 routines are allowed already; disallow one first"; }
+    printf '%s %s\n' "$2" "$3" >> "$_f.tmp.$$" || die "cannot write $_f"
+  fi
+  mv -f "$_f.tmp.$$" "$_f" || die "cannot write $_f"
+  if [ "$1" = allow ]; then
+    printf 'Allowed: %s in %s. Take it back: %s/bin/mind-checkin routine disallow %s %s\n' "$2" "$3" "$dir" "$2" "$3"
+    awk -F"$TAB" -v r="$3" 'tolower($1) == tolower(r) { f = 1 } END { exit !f }' "$(repos_file)" 2>/dev/null || printf 'This Mac lists no checkout of %s yet: run %s/bin/mind-checkin launcher add %s <path>\n' "$3" "$dir" "$3"
+  else printf 'No longer allowed: %s in %s\n' "$2" "$3"; fi
+}
+
 cmd_launcher() {
   sub=${1:-}
   [ $# -eq 0 ] || shift
@@ -3548,10 +3574,11 @@ case $cmd in
   install) cmd_install "$@" ;;
   setup) cmd_setup "$@" ;;
   launcher) cmd_launcher "$@" ;;
+  routine) cmd_routine "$@" ;;
   uninstall) cmd_uninstall ;;
   watch) cmd_watch "$@" ;;
   unwatch) cmd_unwatch "$@" ;;
   watches) cmd_watches "$@" ;;
   wait) cmd_wait "$@" ;;
-  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|find|test | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | release-verify DIR | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
+  *) printf 'usage: mind-checkin setup [--url ORIGIN] [--launcher [--no-auto-add]] [--start | --wait] | install [--launcher [--no-auto-update]] | uninstall | pin [off] | launcher add|auto-add on|off|list|remove|find|test | routine allow|disallow KIND owner/name | login | link | use [ORIGIN | --clear] | logout | status [--test | --here] | hello [on | off | none] | doctor [--json] [--brief] | stop-old-relays | self-update [V SHA256 | --rollback] | release-verify DIR | watch KIND TARGET | unwatch ID [--force] | watches | wait ID\n' >&2; exit 2 ;;
 esac
