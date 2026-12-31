@@ -162,7 +162,6 @@ deliveredf="$dir/relays/$key.delivered"
 pendingf="$dir/relays/$key.pending"
 postsf="$dir/relays/$key.posts"
 postedf="$dir/relays/$key.posted-at"
-hookatf="$dir/relays/$key.hook-at"
 jendedf="$dir/relays/$key.jended"
 wendedf="$dir/relays/$key.wended"
 jpostsf="$dir/relays/$key.jposts"
@@ -627,6 +626,40 @@ HELDJ=0
 NEXT=0
 dlv_next=0
 TOKEN=
+# HK1: do this session's hooks run? Sets HOOKQ, a piece of the poll's query. A hook stamp (tool call or Stop) in the last 10 minutes: hooks=1.
+# A quiet session proves nothing (idle, a long call, Esc, a usage limit, /clear), so then its own transcript is the evidence: 3 or more finished
+# tool calls over 10 minutes newer than every stamp are calls no hook saw: hooks=off with the session's id (`0` was the old, wrong rule; the
+# Mind ignores it). A failed call runs no PostToolUse hook, so it does not count. No transcript to read: nothing is sent (unknown).
+HOOKQ=
+HOOKS_SINCE=$(date +%s)
+hooks_now() {
+  HOOKQ=; _hs=0
+  for _hf in hook-at busy-at idle-at; do _hv=$(fnum "$dir/relays/$key.$_hf"); [ "$_hv" -le "$_hs" ] || _hs=$_hv; done
+  [ "$_hs" -eq 0 ] || [ $(( $(date +%s) - _hs )) -gt 600 ] || { HOOKQ='&hooks=1'; return 0; }
+  _hsid=
+  [ ! -f "$sidsf" ] || _hsid=$(LC_ALL=C grep -E '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' "$sidsf" | tail -n 1)
+  [ -n "$_hsid" ] || return 0
+  # The session may be open on another socket (claude --resume in a second terminal): its calls stamp that key, so only the owner may judge.
+  _hrk=; [ ! -f "$dir/sessions/$_hsid.rk" ] || read -r _hrk _ < "$dir/sessions/$_hsid.rk" || :
+  [ "$_hrk" = "$key" ] || return 0
+  # No stamp yet: only calls since this relay started count, never the session's history.
+  _hfl=$_hs; [ "$_hs" -gt 0 ] || _hfl=$HOOKS_SINCE
+  for _hf in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$_hsid.jsonl"; do
+    [ -f "$_hf" ] || continue
+    _hn=$(tail -c 262144 "$_hf" 2>/dev/null | LC_ALL=C awk -v after=$((_hfl + 600)) '
+      function epoch(s,  y, m, d) { # "2026-12-31T17:40:17" in UTC -> epoch seconds
+        y = substr(s, 1, 4) + 0; m = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+        if (m < 3) { y--; m += 12 }
+        return (365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + d - 719469) * 86400 + substr(s, 12, 2) * 3600 + substr(s, 15, 2) * 60 + substr(s, 18, 2)
+      }
+      /"type":"user"/ && /"type":"tool_result"/ && !/"is_error":true/ && !/"isSidechain":true/ && match($0, /"timestamp":"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/) {
+        if (epoch(substr($0, RSTART + 13, 19)) > after) n++
+      }
+      END { print n + 0 }')
+    if [ "${_hn:-0}" -ge 3 ]; then HOOKQ="&hooks=off&sid=$_hsid"; elif [ "$_hs" -gt 0 ]; then HOOKQ='&hooks=1'; fi
+    return 0
+  done
+}
 # get_poll WAIT TASKS -> body in $T/body, headers in $T/hdr. The poll has its own curl timeout, longer than WAIT and shorter than nginx's 60 s.
 get_poll() {
   _url="$ORIGIN/api/v1/inbox?relay=$relay_id&tasks=$2&wait=$1&format=lines&notices=1&ticks=1&scope=1"
@@ -643,13 +676,11 @@ get_poll() {
     _url="$_url&unproven=$unproven"
   fi
   # PP21: the install this relay runs under (the first field of its .plugin-gen line, only when it is a gen number or connect-line) and
-  # whether this session's hooks ran in the last 10 minutes (relays/KEY.hook-at, read the way doctor reads a stamp). No subprocess but date.
+  # whether this session's hooks run (HK1, hooks_now).
   _g=${gen0%% *}
   case $_g in connect-line) _url="$_url&gen=$_g" ;; ''|*[!0-9]*) ;; *) [ ${#_g} -gt 12 ] || _url="$_url&gen=$_g" ;; esac
-  _hk=0; _hv=0; [ ! -f "$hookatf" ] || read -r _hv < "$hookatf" || :
-  case $_hv in ''|*[!0-9]*) _hv=0 ;; esac
-  [ "$_hv" -gt 0 ] && [ $(( $(date +%s) - _hv )) -le 600 ] && _hk=1
-  _url="$_url&hooks=$_hk&dlv=1&held=$HELD"
+  hooks_now
+  _url="$_url$HOOKQ&dlv=1&held=$HELD"
   _m=$(($1 + 5)); [ "$_m" -le 58 ] || _m=58
   : > "$T/body"; : > "$T/hdr"
   CODE=$({
