@@ -2574,7 +2574,8 @@ cmd_routine() {
   # The launcher's list lock: two changes at once never put a disallowed pair back.
   HELD_LOCK=; trap 'lock_release' EXIT; trap 'exit 130' HUP INT TERM
   launcher_lock || die "another change is running; try again"
-  { [ ! -f "$_f" ] || awk -v p="$2 $3" 'tolower($0) != tolower(p)' "$_f"; } > "$_f.tmp.$$" || die "cannot write $_f"
+  # By the first two fields, ignoring case: every line the launcher accepts for this pair goes, spaced by hand or not.
+  { [ ! -f "$_f" ] || awk -v k="$2" -v r="$3" 'tolower($1) != tolower(k) || tolower($2) != tolower(r)' "$_f"; } > "$_f.tmp.$$" || die "cannot write $_f"
   if [ "$1" = allow ]; then
     [ "$(grep -c . "$_f.tmp.$$")" -lt 20 ] || { rm -f "$_f.tmp.$$"; die "20 routines are allowed already; disallow one first"; }
     printf '%s %s\n' "$2" "$3" >> "$_f.tmp.$$" || die "cannot write $_f"

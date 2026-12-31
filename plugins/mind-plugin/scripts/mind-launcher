@@ -62,7 +62,7 @@
 #    `--selfcheck` prints LAUNCHER_V and exits 0 without touching anything (mind-checkin runs it on the new file before installing it).
 #    LU14: three exits within CRASH_WINDOW seconds of start in a row roll the files back once (`mind-checkin self-update --rollback`).
 #  - RN3/RN5-RN7: at version 24 the poll says `routine` in `can`, and a routine line `R <runId> <kind> <repo> <attempt>` runs one fixed, read-only
-#    `claude -p` in the listed checkout. Kind from the catalog here, attempt 1-2, and the exact "kind repo" pair must be in ~/.config/mind/launcher-routines,
+#    `claude -p` in the listed checkout. Kind from the catalog here, attempt 1-2, and the whole "kind repo" pair (ignoring case) must be in ~/.config/mind/launcher-routines,
 #    which only the person writes (`mind-checkin routine allow`); nothing from the wire writes it. At most 4 starts per pair in 24 hours. The report
 #    stays on this Mac: only ok, a count or one fixed error word is sent.
 #  - The repo is looked up in ~/.config/mind/launcher-repos (written by the person, by MO8 and by `find`); a repo not in it is `no-repo`.
@@ -87,7 +87,8 @@ NL='
 # v22: GL36 a Ghostty session's terminal is focused by its tty, and resumed in a new Ghostty window.
 # v23: YM2 finds the Mind's repos next to the listed checkouts; says `find-repo`.
 # v24: RN5-RN7 routine runs (`R` lines); says `routine`.
-LAUNCHER_V=24
+# v25: RN3 an allowed routine pair matches ignoring the repo's casing.
+LAUNCHER_V=25
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
@@ -835,7 +836,7 @@ handle_routine() {
   att=1
   case ${4:-} in 1|2) att=$4 ;; *) bad=1 ;; esac
   if [ -z "$bad" ]; then
-    routine_kind_ok "$2" && repo_ok "$3" && origin_ok "$ORIGIN" && routine_pairs | grep -qxF -- "$2 $3" || bad=1
+    routine_kind_ok "$2" && repo_ok "$3" && origin_ok "$ORIGIN" && routine_pairs | grep -qixF -- "$2 $3" || bad=1
   fi
   take "routine/$lid" || { log "routine $lid: take lost"; rmdir "$RT_DIR" 2>/dev/null; return 0; }
   [ -z "$bad" ] || { routine_fail "$lid" "$att" bad-launch; return 0; }
