@@ -89,7 +89,8 @@ NL='
 # v24: RN5-RN7 routine runs (`R` lines); says `routine`.
 # v25: RN3 an allowed routine pair matches ignoring the repo's casing.
 # v26: RN9 IV kind `routine` ("Fix in a new session" on a routine's findings).
-LAUNCHER_V=26
+# v27: CL35 a fix session's name has the repo's short name: "Fix app#12 conflict".
+LAUNCHER_V=27
 # LU12: `--selfcheck` is how mind-checkin proves a fetched launcher parses and runs before it installs it: print the version, touch nothing.
 [ "${1:-}" != --selfcheck ] || { printf '%s\n' "$LAUNCHER_V"; exit 0; }
 # LU6: the checksum of this file at start. The plugin hook replaces the file in place (tmp + mv); a running sh keeps the old code, so the loop
@@ -772,7 +773,8 @@ handle_line() { # handle_line "<line>"
     if ! git -C "$rpath" worktree add --detach "$wt" "$base" >/dev/null 2>&1 </dev/null; then log "launch $lid: worktree add failed"; fail_launch "$lid" claude-failed; return 0; fi
   fi
   prompt=$(prompt_for "$kind" "$repo" "$n" "$ORIGIN" "$key") || { fail_launch "$lid" bad-launch; return 0; }
-  sname="Fix #$n $kind"
+  # At most 59 of the repo's name: the Mind refuses a session name over 80 characters. FixSession.tsx claudeBgCommand cuts it the same way.
+  sname="Fix $(printf '%.59s' "${repo##*/}")#$n $kind"
   # 5. No permission flag: the person's own default mode and settings apply. The session gets a normal umask and locale, not this
   # script's (077, C). Output goes to a file, not a pipe: a daemon that keeps the pipe open can never hang this script.
   start_session "$lid" "$wt" "$sname" "$prompt" "$lock" "$repo #$n $kind" "$mode"
