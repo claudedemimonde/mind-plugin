@@ -273,7 +273,7 @@ The goal: when a reviewer opens the PRD, nothing stops them from approving it. Y
 
 1. Do Step 0, but keep only the Mind, the repo, the owner, the design paths and `notes`: the key prefix, the lenses and the offer to save are for a new pitch. Take the PRD from the key that the developer gave. With no key, call `list_specs` and ask which one.
 2. Find the PRD (this replaces the question in Step 0 about which Mind). When `list_minds` shows several Minds, call `get_spec` with the key in each one and take the Mind that has it. Ask only when two have it. Pass that `mindId` with every decision number too.
-3. Call `get_spec` with `detail: "summary"`. A field that is null or false can be absent, but `needsSoThat` and `proofPlan` are never in a summary. So read them for every criterion that is not approved: call `get_spec` with those `criterionIds`. That call sends the rest of the PRD along each time, so ask for them all in one call. Do not read the whole PRD with `"full"`: it can be more than twice as long. When a reply is saved to a file, read it with `jq`, a part at a time. Skip criteria with `removed: true` from here on. Keep the list of live criterion ids, each with its current version: F5 compares against it.
+3. Call `get_spec` with `detail: "summary"`. A field that is null or false can be absent, but `needsSoThat` and `proofPlan` are never in a summary. So read them, and `role`, for every criterion that is not approved or has an open proposal: call `get_spec` with those `criterionIds`. That call sends the rest of the PRD along each time, so ask for them all in one call. Do not read the whole PRD with `"full"`: it can be more than twice as long. When a reply is saved to a file, read it with `jq`, a part at a time. Skip criteria with `removed: true` from here on. Keep the list of live criterion ids, each with its current version: F5 compares against it.
 4. Call `list_spec_entries` with `limit: 200` and `kinds: ["comment", "proposal", "position", "field_draft"]`. It gives only the newest 200. When you get 200 back, older ones are missing: call it again with `criterionId` for each criterion that is not approved, has `openProposals` above 0, or has `objected` true. Skip approved criteria with only comments, and say so in the result. For older comments on the whole PRD, call it once with only `kinds: ["comment"]`.
 5. Stop with one line when the PRD is archived.
 6. When the PRD has no journey or no criteria, it is still a pitch. Do Phases 3 to 5 for the missing part, then come back to F2.
@@ -294,6 +294,8 @@ Start with one line: how many criteria are approved, and what stops the rest. Th
 |---|---|
 | A field nobody has written | `missing` |
 | A criterion that cannot be approved yet | its `needs` (texts, `step`, `oracle`, `proofPlan`), `needsSoThat` |
+| The Approve button will refuse it, while `needs` is empty | `role` with the wrong `proofPlan`, or an open proposal on a criterion with no `proofPlan`: see "The approve gate" below |
+| Open proposals that close each other | `openProposals` of 2 or more: accepting one closes the rest, so a point can get lost |
 | Never approved | `approvedV` is null (with `criterionIds`: `approved` is null). `waitingOn` names who, but it is empty until `needs` is empty |
 | A new version waits for approval | `approvedV` is a number and is not `current.v`. The other fields can all look clean. `changedSinceApproved` shows changed fields; compare the texts of `current` and `approved` yourself |
 | The sign-off is out of date | `signOff.stale` is true. It must be signed again after the last approval |
@@ -313,6 +315,15 @@ Start with one line: how many criteria are approved, and what stops the rest. Th
 | Text that is out of date | the 3a findings: the thing is built already, with another number, file or flag name |
 | A question that facts already answer | `questions` with no `resolved`, next to the 3a and 3b findings |
 
+**The approve gate.** An empty `needs` does not prove that Approve works. Check each criterion that is not approved, and each one with an open proposal, against this list:
+
+- It has all its texts, a `step`, an `oracle`, a `soThat` and a `proofPlan`, and no `pendingOn`.
+- `role: "rule"`: the `proofPlan` is `{ kind: "automated", test: { repo, path, name, negative: true } }`. The name says what makes the test fail: the thing the rule forbids. A `measured` or `human` plan is refused. Only a root PRD's shared-terms rule (`TERMS`, step `everywhere`) is different: it takes a `human` plan.
+- `role: "interface"`: an automated test with `receivingSide: true`, in a repo of another PRD of the same tree.
+- An automated plan names a repo of the PRD's profile and a test `name` or a `scenarioId`. The test does not have to exist yet. When it does not, say so in the result.
+- An approved criterion can have no `proofPlan` and look clean. It is refused as soon as a proposal on it is accepted. Setting `proofPlan` on an approved criterion never reopens it, so fill it before the person accepts. `soThat` and `oracle` do reopen it: leave those, and name them in the result.
+- Text from a drift fix (`versionSources` ends with `drift`, or an accepted drift proposal that nobody edited) is approved one at a time. A button that approves two or more refuses it. Tell the person.
+
 `prdStage` says where the PRD is on the page; `phase` can say something else. When no row applies, say so in one line and stop.
 
 The count of 5 to 12 criteria is for a new pitch. Never cut a criterion of an existing PRD to reach it.
@@ -324,7 +335,8 @@ Start with what stops approval. Then do the weak criteria. A gap on an approved 
 1. **You can close it from facts** (the PRD, the repo, a decided decision): draft the fix. Never invent the journey, a number or a person's answer.
 2. **Only the developer knows:** ask one question at a time, with your proposed answer. "skip" leaves the gap in the F5 list.
 3. **Another person must decide:** use `raise_decision` with that person as `ownerSub`, and set `pendingOn` on the criterion whose number waits.
-4. Show the drafts together, old text next to new text. Write them after the developer says yes. When `soloAuthor.active` is true, say first that what you write may be approved automatically, because it counts as that person's own work.
+4. **Make every repair that changes no rule text yourself, at once, without asking:** `proofPlan` on any criterion, and `soThat`, `oracle` and `requirementIds` on one that was never approved. Report each one. When two or more open proposals on a criterion can all hold, add one proposal that holds all their points, with an `oracle` that fits, and say which one to accept. When they cannot all hold, say which one you recommend.
+   For every other change, show the drafts together, old text next to new text. Write them after the developer says yes. When `soloAuthor.active` is true, say first that what you write may be approved automatically, because it counts as that person's own work.
 5. **New words can break the check.** When you change a rule or a number, read the `oracle` and `proofPlan` of that criterion, and the other criteria that name the same number. Draft those fixes in the same go. The same goes for an open proposal that someone is about to accept.
 6. **When the only gap is an approval,** draft nothing. Say in one or two sentences what changed since the approved version, whether it holds against the repo, and what you recommend.
 7. **A question that facts already answer:** put the answer and its source in a comment on the PRD, and name the person who can close the question. Do not close it yourself.
@@ -359,8 +371,8 @@ Other people and sessions work on the PRD too. Just before each write, call `get
 
 1. Do the "Enough" check of Phase 6 (the fresh `Explore` subagent) on the criteria that are not approved yet and the ones that you changed. Skip it when the only gap was an approval. Close what it finds through F3. Do not write "Buildable check: done" into a PRD that has no `R-choice`.
 2. Call `get_spec` again. Compare the live criterion ids with the F1 list: each id is still there and has no new `removal`, unless the developer agreed to remove it. When one is gone by mistake, tell the developer at once and send it again with `onlyCriteria`, the same id and the same texts. Do not use `add_criterion` for this: it makes a new id and loses the history.
-3. After each accepted proposal, call `get_spec` again. When `needs` of that criterion names `proofPlan`, draft one from its `oracle`, show it, and set it with `edit_criterion` after a yes. Then `waitingOn` must name the approver. Only now ask that person to approve.
-4. Go through the F2 table again on this fresh copy. Ready means that no row stops an approval or the sign-off, except steps that only people can do in the app. List those steps.
+3. After each accepted proposal, call `get_spec` again. When the criterion has no `proofPlan`, or one that no longer fits the new words, draft one from its `oracle` and set it with `edit_criterion`. Then `waitingOn` must name the approver. Only now ask that person to approve.
+4. Go through the F2 table and "The approve gate" again on this fresh copy, for every criterion that is not approved or has an open proposal. Never say "ready" from `needs` and `waitingOn` alone. When the person still gets a refusal, read its text, fix that cause on every criterion that has it, and not only on the one they showed. Ready means that no row stops an approval or the sign-off, except steps that only people can do in the app. List those steps.
 5. Tell the developer the result:
    - **Ready**, or **Not ready yet** with what is left. An open proposal that waits for a person is such a step: name the person.
    - What you changed, one line each.
