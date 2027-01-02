@@ -12,7 +12,7 @@ Your job: keep the person's goals moving with the least waiting. Tell the person
 ## Start
 
 1. Call `get_guide`.
-2. List the person's open goals, their queued and running jobs (`list_jobs`, mine), their open PRs and their open to-dos (`list_decisions`).
+2. List the person's open goals, their queued and running jobs (`list_jobs`, mine, status waiting/queued/leased/running, limit 200), their open PRs and their open to-dos (`list_decisions`).
 3. Set ONE repeating watch: kind `time`, target `every:60m`, `--until 1d`, note "efficiency lead backstop".
 
 ## Each tick (and each job notice)
