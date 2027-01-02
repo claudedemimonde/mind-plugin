@@ -42,11 +42,14 @@
 #    Coalescing: done/PASS results of a session wait and go out as ONE turn (a line each) at most every 10 minutes (MIND_RELAY_JOB_COALESCE minutes or
 #    job-coalesce-min, 0 = off); FAIL, BLOCKED, ROUND_CAP, held and push-refused results still post at once.
 #  - Watches (BT27-BT37): `mind-checkin watch` writes `W <epoch> <watchId>` lines to relays/KEY.watches (PP20 a), the hook still to sessions/<id>.watches, which the relay keeps reading (migration); the relay appends `D <watchId>`
-#    when an id was posted or the server called it denied. The poll names the open ids (at most 20, never one it holds as fired; with more open they
+#    when an id was posted or the server called it denied. The poll names the open ids (at most 20; with more open they
 #    take turns, see watches_open, and the poll waits shorter). A fired answer
 #    (`K id fired "quoted firedText"`) is kept in relays/KEY.wended and posted in ONE turn with whatever else that poll brings: a job turn, a
 #    message turn, or a turn of its own. WR1: it does NOT use the job-turn cap; its own pace is one turn carrying watches every 2 minutes
-#    (relays/KEY.wpace, stamped by every turn that carries a fired watch and by a tick-only turn), a paused relay posts nothing, and a held one is never named again.
+#    (relays/KEY.wpace, stamped by every turn that carries a fired watch and by a tick-only turn). A paused relay posts nothing.
+#    Only an otherwise idle relay names a held calm watch again, as a heartbeat until delivery.
+#    A CALM result blocks nothing (job done, review APPROVE, PR merged, green checks, a new Mind build: watch_split) and posts alone only when JOB_COALESCE has
+#    passed since the last turn with a calm result (relays/KEY.jcoal, shared with job results); any turn that goes out anyway carries it. 0 = off.
 #  - Repeating watches (BT53): the relay sends `ticks=1` and `<id>:<S>` for every watch it polls. The server answers a repeating watch `K id tick seq "text"`
 #    when its seq is above S. Per repeating watch the relay keeps S (the last seq it saw: it is sent at once, so the poll never gets a tick twice and never
 #    spins) and D (the last seq it posted) in relays/KEY.ticks, one "id S D" line each, a small file it rewrites (never the append-only .watches). A tick
@@ -97,7 +100,7 @@ WPACE=$(num "${MIND_RELAY_WPACE:-}" 120)
 # polled by then is reported as one nothing polls (PP20 d), and a new one may wait a whole round for its first turn.
 WROUND=90
 BUNDLE_EVERY=$(num "${MIND_RELAY_BUNDLE:-}" 900)
-# Setting: done/PASS job results of a session are coalesced into ONE turn at most every JOB_COALESCE_MIN minutes (default 10, 0 = off). The value is
+# Setting: done/PASS job results and calm watch results of a session are coalesced into ONE turn at most every JOB_COALESCE_MIN minutes (default 10, 0 = off). The value is
 # MIND_RELAY_JOB_COALESCE (minutes) or the first line of $dir/job-coalesce-min; MIND_RELAY_JOB_COALESCE_SEC (seconds) is for the tests.
 _jc=${MIND_RELAY_JOB_COALESCE:-}
 [ -n "$_jc" ] || { [ ! -f "$dir/job-coalesce-min" ] || read -r _jc < "$dir/job-coalesce-min" || :; }
@@ -498,7 +501,14 @@ held_note() {
   _hp=0; [ ! -s "$pendingf" ] || _hp=$(grep -c . "$pendingf")
   HELD=$((HELDJ + _hw + _hp))
   NEXT=0
-  if [ "$_hw" -gt 0 ]; then NEXT=$(( $(fnum "$wpacef") + WPACE )); fi
+  if [ "$_hw" -gt 0 ]; then
+    NEXT=$(( $(fnum "$wpacef") + WPACE ))
+    watch_split
+    if [ ! -s "$T/wurg" ]; then
+      _hc=$(( $(fnum "$jcoalf") + JOB_COALESCE ))
+      [ "$_hc" -le "$NEXT" ] || NEXT=$_hc
+    fi
+  fi
   if [ "$HELDJ" -gt 0 ]; then
     _hj=$(( $(fnum "$jbundlef") + $(bundle_every) ))
     if [ "$NEXT" -eq 0 ] || [ "$_hj" -lt "$NEXT" ]; then NEXT=$_hj; fi
@@ -1441,6 +1451,14 @@ jobs_flush() {
   : > "$T/jheld"; : > "$T/jcoal"; COALHELD=0
   jobs_stream
   jobs_plan > "$T/jplan"
+  # Done/PASS groups that the window holds: a turn for watches meanwhile must not move the shared stamp, or they would wait a second window.
+  JOBWAIT=
+  if ! calm_window_clear; then
+    while read -r _t _s _rest; do
+      # shellcheck disable=SC2086
+      if [ "$_t" = P ] && jobs_coalescable $_rest; then JOBWAIT=1; fi
+    done < "$T/jplan"
+  fi
   while read -r _t _s _rest; do
     case $_s in ''|*[!A-Za-z0-9_-]*) continue ;; esac
     # shellcheck disable=SC2086
@@ -1462,9 +1480,11 @@ jobs_flush() {
   return 0
 }
 # Job-result coalescing: a group whose held results are all done/PASS (flag q) waits for the per-session window; anything else (a FAIL, BLOCKED, ROUND_CAP,
-# held, push refused, a cancel) is posted by jobs_turn at once. A job a session waits on by wait_for_jobs is answered by that call, and one it watches
-# (`mind-checkin watch job`) is delivered at once by the watch turn, so neither depends on this window.
+# held, push refused, a cancel) is posted by jobs_turn at once. A job a session waits on by wait_for_jobs is answered by that call, not held here; a
+# done result of a watched job (`mind-checkin watch job`) is calm (watch_split) and shares this window.
 COALHELD=0
+JOBWAIT=
+calm_window_clear() { [ $(( $(date +%s) - $(fnum "$jcoalf") )) -ge "$JOB_COALESCE" ]; }
 jobs_coalescable() { # ids...
   [ "$JOB_COALESCE" -gt 0 ] || return 1
   for _ci in "$@"; do
@@ -1645,39 +1665,74 @@ ticks_posted() {
   done
   TKS=
 }
-# Sets WTEXT (JSON text, led by the fixed preamble), WIDS (held fired results, only when the 2-minute watch pace allows, WR1) and WTICK/TKS (held ticks), at most 20
-# each. All stay empty while paused, so a held result is neither sent nor lost. Ticks ride any turn that posts (BT53); a tick-only turn is ticks_flush.
+# Splits the held fired results into $T/wurg and $T/wcalm. CALM = it blocks nothing: the server's text (watchEval.ts, watchDeps.ts) BEGINS with one
+# of the fixed forms below; the quoted part after that beginning is never looked at. Anything else, and everything with JOB_COALESCE 0, is urgent.
+watch_split() {
+  : > "$T/wurg"; : > "$T/wcalm"
+  [ -s "$wendedf" ] || return 0
+  awk -F"$TAB" -v on="$JOB_COALESCE" -v urg="$T/wurg" -v calm="$T/wcalm" '
+    on + 0 > 0 && match($3, /^[A-Za-z0-9_-]+: "Job [A-Za-z0-9_-]+ ended: done[.] /) {
+      # A review can end before its verdict arrives. Only an explicit approval can wait.
+      label = substr($3, RLENGTH + 1)
+      if (label ~ /^No PR[.]/ || (label ~ /^Review/ && label !~ /^Review( of [A-Za-z0-9_.\/-]+#[0-9]+)?: APPROVE[.]/)) print > urg
+      else print > calm
+      next
+    }
+    on + 0 > 0 && $3 ~ /^[A-Za-z0-9_-]+: "(PR [A-Za-z0-9_.\/-]+#[0-9]+ (review: APPROVE on |was merged[.]|checks finished: success on )|Mind now runs build )/ { print > calm; next }
+    { print > urg }' "$wendedf"
+}
+# May held fired results post in a turn of their own now? The watch pace (WR1) for all of them; calm ones alone also wait for the shared window.
+watch_due() {
+  [ -s "$wendedf" ] && [ -z "$paused" ] && [ "$(wpace_wait)" = 0 ] || return 1
+  watch_split
+  # JOBWAIT: the window ended after jobs_flush looked; the calm ones go with those job results on the next pass, not in a turn before them.
+  [ -s "$T/wurg" ] || { [ -z "$JOBWAIT" ] && calm_window_clear; }
+}
+# Sets WTEXT (JSON text, led by the fixed preamble), WIDS (held fired results) and WTICK/TKS (held ticks), at most 20 each. Called for a turn that
+# goes out: urgent results only when the 2-minute watch pace allows (WR1), calm ones always (they add no wake), urgent first under the 20.
+# WPACED = the turn restarts the pace; CALMSENT = it takes every held calm result, so it restarts the calm window. All stay empty while paused, so
+# a held result is neither sent nor lost. Ticks ride any turn that posts (BT53); a tick-only turn is ticks_flush.
 watch_text() {
-  WTEXT=; WIDS=; WTICK=; TKS=; TLINES=
+  WTEXT=; WIDS=; WTICK=; TKS=; TLINES=; WPACED=; CALMSENT=
   [ -z "$paused" ] || return 0
   _wl=
-  if [ -s "$wendedf" ] && [ "$(wpace_wait)" = 0 ]; then
+  if [ -s "$wendedf" ]; then
+    watch_split
+    : > "$T/wtake"
+    if [ "$(wpace_wait)" = 0 ]; then WPACED=1; cat "$T/wurg" > "$T/wtake"; fi
+    _wu=$(grep -c . "$T/wtake")
+    cat "$T/wcalm" >> "$T/wtake"
     _wc=0
     while IFS=$TAB read -r _wi _we _wl1; do
       [ "$_wc" -lt 20 ] || break
       _wl="${_wl:+$_wl\\n}- $(jesc "$_wl1")"
       WIDS="${WIDS:+$WIDS }$_wi"
       _wc=$((_wc + 1))
-    done < "$wendedf"
+    done < "$T/wtake"
+    # Calm ones left over the 20 do not restart the window: they go at the next pace slot.
+    if [ -s "$T/wcalm" ] && [ $((_wu + $(grep -c . "$T/wcalm"))) -le 20 ]; then CALMSENT=1; fi
   fi
   tick_lines
   [ -z "$TKS" ] || WTICK=1
   [ -n "$WIDS$WTICK" ] || return 0
   WTEXT="Mind watches $PREAMBLE:\\n$_wl${TLINES:+${_wl:+\\n}$TLINES}"
 }
-# The ids of a posted turn are closed (D) in their session files, remembered for the delivered report once the wake settles (WR3), and the watch pace restarts; its ticks are marked posted.
+# The ids of a posted turn are closed (D) in their session files, remembered for the delivered report once the wake settles (WR3), and the watch pace
+# (and, for calm results, the shared window) restarts; its ticks are marked posted.
 watch_done() {
   watches_stream
   _wt=$(fnum "$lastpostf"); [ "$_wt" -gt 0 ] || _wt=$(date +%s)
   for _wi in $WIDS; do watch_close "$_wi"; printf '%s %s\n' "$_wi" "$_wt" >> "$wsettlef"; done
   # Ticks ride free: only a turn that carried a fired watch restarts the pace.
-  [ -z "$WIDS" ] || wr "$wpacef" "$(date +%s)"
-  WIDS=
+  [ -z "$WIDS" ] || [ -z "$WPACED" ] || wr "$wpacef" "$(date +%s)"
+  [ -z "$CALMSENT" ] || [ -n "$JOBWAIT" ] || wr "$jcoalf" "$(date +%s)"
+  WIDS=; CALMSENT=
   [ -z "$TKS" ] || ticks_posted
   WTICK=
 }
 # A turn of its own for held fired results, when no other turn of this poll carried them (ticks ride it). Returns 1 when it could not post.
 watches_flush() {
+  watch_due || return 0
   watch_text
   [ -n "$WIDS" ] || return 0
   if ! post_line "$WTEXT"; then fail || exit 0; return 1; fi
@@ -1699,18 +1754,19 @@ ticks_flush() {
   [ -s "$tendedf" ] || return 0
   if [ -n "$paused" ]; then : > "$tendedf"; return 0; fi
   [ "$(wpace_wait)" = 0 ] || return 0
-  # A held fired watch goes first (WR1): watches_flush carries the ticks with it. Its post failed this pass (the socket refused, fail napped),
-  # so a tick-only turn now would stamp the pace without it and hold the fired watch 2 more minutes.
-  [ ! -s "$wendedf" ] || return 0
+  # A held fired watch that is due goes first (WR1): watches_flush carries the ticks with it. Its post failed this pass (the socket refused, fail
+  # napped), so a tick-only turn now would stamp the pace without it and hold the fired watch 2 more minutes.
+  ! watch_due || return 0
   if ! tick_caps_ok; then : > "$tendedf"; return 0; fi
-  tick_lines
+  # Calm results the window still holds ride this turn.
+  watch_text
   [ -n "$TKS" ] || return 0
-  if ! post_line "Mind watches $PREAMBLE:\\n$TLINES"; then fail || exit 0; return 1; fi
+  if ! post_line "$WTEXT"; then fail || exit 0; return 1; fi
   _tn=$(date +%s)
   printf '%s\n' "$_tn" >> "$tpostsf"
   tail -n 200 "$tpostsf" > "$tpostsf.tmp.$$" 2>/dev/null && mv -f "$tpostsf.tmp.$$" "$tpostsf"
+  watch_done
   wr "$wpacef" "$_tn"
-  ticks_posted
 }
 # After a poll: denied ids are closed; a fired result is held (wended) until a turn posts it.
 WPROG=
@@ -1791,18 +1847,18 @@ adopt_old() {
       done < "$dir/relays/$_ok.ticks"
     fi
     [ -f "$dir/relays/$_ok.tposts" ] && cat "$dir/relays/$_ok.tposts" >> "$tpostsf"
-    # WR8: the job posts (the hourly cap), the watch ids still to report, the watch pace and the bundle stamp come along.
+    # WR8: the job posts (the hourly cap), the watch ids still to report, the watch pace, the bundle and the calm-window stamps come along.
     for _af in jposts wposted wsettle; do
       [ -f "$dir/relays/$_ok.$_af" ] && cat "$dir/relays/$_ok.$_af" >> "$dir/relays/$key.$_af"
     done
-    for _af in wpace jbundle; do
+    for _af in wpace jbundle jcoal; do
       _ov=$(fnum "$dir/relays/$_ok.$_af")
       [ "$_ov" -le "$(fnum "$dir/relays/$key.$_af")" ] || wr "$dir/relays/$key.$_af" "$_ov"
     done
     [ -f "$dir/relays/$_ok.dropped" ] && cat "$dir/relays/$_ok.dropped" >> "$droppedf"
     [ -f "$dir/relays/$_ok.delivered" ] && cat "$dir/relays/$_ok.delivered" >> "$deliveredf"
     [ -f "$dir/relays/$_ok.posts" ] && cat "$dir/relays/$_ok.posts" >> "$postsf"
-    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wcur "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".held "$dir/relays/$_ok".ticks "$dir/relays/$_ok".tended "$dir/relays/$_ok".tposts "$dir/relays/$_ok".dropped
+    rm -f "$dir/relays/$_ok".pending "$dir/relays/$_ok".delivered "$dir/relays/$_ok".posts "$dir/relays/$_ok".left "$dir/relays/$_ok".status "$dir/relays/$_ok".sids "$dir/relays/$_ok".pid "$dir/relays/$_ok".watches "$dir/relays/$_ok".wcur "$dir/relays/$_ok".wended "$dir/relays/$_ok".jposts "$dir/relays/$_ok".wposted "$dir/relays/$_ok".wsettle "$dir/relays/$_ok".wpace "$dir/relays/$_ok".jbundle "$dir/relays/$_ok".jcoal "$dir/relays/$_ok".held "$dir/relays/$_ok".ticks "$dir/relays/$_ok".tended "$dir/relays/$_ok".tposts "$dir/relays/$_ok".dropped
   done
   sort -n "$postsf" 2>/dev/null | tail -n 100 > "$postsf.tmp.$$" && mv -f "$postsf.tmp.$$" "$postsf"
   tail -n 200 "$deliveredf" > "$deliveredf.tmp.$$" 2>/dev/null && mv -f "$deliveredf.tmp.$$" "$deliveredf"
@@ -1833,6 +1889,7 @@ tidy_relays() {
 adopt_old
 tidy_relays
 last_probe=$(date +%s)
+last_poll=0
 while :; do
   alive || exit 0
   # Two relays that passed the "live one wins" check in the same moment both wrote a pid; the last write wins and the other leaves here, before
@@ -1859,6 +1916,7 @@ while :; do
   post_due_notices
   agents_check
   # BT23: held job results that are due go out, and the open job ids to poll come out of the same pass.
+  _fl=$(date +%s)
   jobs_flush
   watches_flush
   ticks_flush
@@ -1867,6 +1925,13 @@ while :; do
   WATCHPOLL=$(watches_open | tr '\n' ',')
   WATCHPOLL=${WATCHPOLL%,}
   tasks=$(collect_tasks)
+  # An idle relay can hold a calm watch longer than the server's 5-minute live limit. Inbox requires an id.
+  # Name one held watch once per normal poll interval. take_watches ignores the duplicate fired answer.
+  heartbeat=
+  if [ -z "$tasks$JOBPOLL$JOBPR$WATCHPOLL$paused" ] && [ -s "$wendedf" ] && [ -s "$T/wcalm" ] && [ $((_now - last_poll)) -ge "$POLL_WAIT" ]; then
+    WATCHPOLL=$(awk 'NR == 1 && $1 ~ /^[A-Za-z0-9_-]+$/ && length($1) <= 64 { print $1 }' "$T/wcalm")
+    [ "$POLL_WAIT" -gt 0 ] && heartbeat=$WATCHPOLL # With wait=0 keep the normal anti-spin nap.
+  fi
   if [ -z "$tasks" ] && [ -z "$JOBPOLL" ] && [ -z "$JOBPR" ] && [ -z "$WATCHPOLL" ]; then
     # Nothing to poll for. The loop is healthy, signed in and listening: `mind-checkin status --here` reads this stamp.
     wr "$polledf" "$(date +%s)"
@@ -1886,6 +1951,8 @@ while :; do
   if [ "$NEXT" -gt 0 ] && [ -z "$paused" ]; then
     _hd=$((NEXT - $(date +%s)))
     if [ "$_hd" -gt 0 ] && [ "$_hd" -lt "$_pw" ]; then _pw=$_hd; [ "$_pw" -ge 2 ] || _pw=2; fi
+    # The moment came between this pass's flush and here: look again at once, not after a whole long poll.
+    if [ "$_hd" -le 0 ] && [ "$NEXT" -gt "$_fl" ]; then _pw=2; fi
   fi
   # BT23: the ids marked waiting are only those of a session that is idle (and never while paused).
   # BT53: with ticks held, never wait past the moment they may post (at least 2 s).
@@ -1908,6 +1975,7 @@ while :; do
   PJOBS=; PPR=; PWAIT=; PWATCH=
   if [ "$CODE" != 200 ]; then fail || exit 0; continue; fi
   bo=0
+  last_poll=$started
   wr "$polledf" "$(date +%s)"
   [ ! -f "$T/wcur" ] || mv -f "$T/wcur" "$wcurf"
   parse_body
@@ -1923,7 +1991,7 @@ while :; do
   split_new
   if [ ! -s "$T/new" ] && [ ! -s "$T/ackonly" ] && [ ! -s "$T/noticeack" ] && [ ! -s "$T/dropped" ]; then
     # A poll that came back at once with nothing is not a long poll: do not spin (a poll that brought a job result did its work).
-    post_due_notices || { [ -n "$JPROG$WPROG" ] || [ $(($(date +%s) - started)) -ge 2 ] || nap 5 || exit 0; }
+    post_due_notices || { [ -n "$JPROG$WPROG$heartbeat" ] || [ $(($(date +%s) - started)) -ge 2 ] || nap 5 || exit 0; }
     continue
   fi
   if [ -s "$T/new" ]; then
